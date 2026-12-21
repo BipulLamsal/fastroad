@@ -246,3 +246,23 @@ Tested by driving 30-50 s in each (OpenCV detector):
 - Fog and dusk.
 - Edge detection (`Canny` + `HoughLinesP`) for when the road and its
   surroundings are the same colour, like a snowy road in snow.
+
+## RoadNet: training a network from the vision pipeline
+
+The OpenCV pipeline labels its own training data. On frames where it's
+confident, the road mask, lane markings and steering values are recorded.
+
+1. `python3 tools/recorder.py` starts a local recorder (127.0.0.1:8765 only).
+   Chrome needs **Local network access** allowed for slowroads.io.
+2. In the game press **F6** to record while the autopilot drives. Frames go to `data/`.
+3. `.venv/bin/python tools/train.py --epochs 25` trains RoadNet in PyTorch on the CPU
+   and exports `models/roadnet.json/.bin`.
+4. `node build.js` embeds the trained weights in the userscript. RoadNet then runs
+   in a Web Worker (TF.js WASM backend), and the overlay compares it with OpenCV.
+
+Setup: `python3 -m venv .venv && .venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu numpy matplotlib`
+
+## Paper
+
+`paper/paper.md` is the write-up of the experiments; `paper/build.sh` builds
+`paper.html` and `paper.pdf` (needs pandoc and chromium).

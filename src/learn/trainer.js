@@ -82,20 +82,53 @@
       try { const r = await (await caches.open('slorod')).match(STEPS); return r ? Number(await r.text()) : 0; } catch { return 0; }
     }
 
-    async function start() {
+    // Trained weights from tools/train.py: set them layer by layer (the layer
+    // names match), then run the test frame from training and compare.
+    function loadTrained(w) {
+      const raw = Uint8Array.from(atob(w.b64), c => c.charCodeAt(0));
+      const all = new Float32Array(raw.buffer);
+      for (const [name, arrs] of Object.entries(w.meta.layers)) {
+        model.getLayer(name).setWeights(arrs.map(a => tf.tensor(all.subarray(a.offset, a.offset + a.shape.reduce((p, q) => p * q, 1)), a.shape)));
+      }
+      const t = w.meta.test;
+      const [area, lanes, drive] = tf.tidy(() =>
+        model.predict(tf.tensor4d(Uint8Array.from(t.input), [1, H, W, 3], 'int32').toFloat().div(255)).map(x => x.dataSync()));
+      const sum = a => a.reduce((p, q) => p + q, 0);
+      const diff = Math.max(Math.abs(sum(area) - t.area_sum) / (t.area_sum + 1), Math.abs(sum(lanes) - t.lanes_sum) / (t.lanes_sum + 1),
+        Math.abs(drive[0] - t.drive[0]), Math.abs(drive[1] - t.drive[1]));
+      return diff;
+    }
+
+    async function start(trained) {
       importScripts(cfg.TFJS_URL);
       tf = self.tf;
-      await tf.setBackend('cpu');
-      await tf.ready();
-      try {
-        model = await tf.loadLayersModel(SAVE);
-        steps = await loadSteps();
-      } catch {
-        model = self.build(tf, { H, W });
+      if (trained) {
+        // Only running it: the WASM backend is fast on the CPU (it can't train).
+        try {
+          importScripts(cfg.WASM_URL + 'tf-backend-wasm.min.js');
+          tf.wasm.setWasmPaths(cfg.WASM_URL);
+          await tf.setBackend('wasm');
+        } catch { await tf.setBackend('cpu'); }
+      } else {
+        await tf.setBackend('cpu');
       }
-      compile(model);
-      postMessage({ type: 'ready', steps, params: model.countParams(), backend: tf.getBackend() });
-      train();
+      await tf.ready();
+      let check = null;
+      if (trained) {
+        model = self.build(tf, { H, W });
+        check = loadTrained(trained);
+        on = false;
+      } else {
+        try {
+          model = await tf.loadLayersModel(SAVE);
+          steps = await loadSteps();
+        } catch {
+          model = self.build(tf, { H, W });
+        }
+        compile(model);
+      }
+      postMessage({ type: 'ready', steps, params: model.countParams(), backend: tf.getBackend(), trained: !!trained, check });
+      if (!trained) train();
     }
 
     async function train() {
@@ -126,7 +159,9 @@
     }
 
     onmessage = ({ data: m }) => {
-      if (m.type === 'add') {
+      if (m.type === 'start') {
+        self.startWith(m.trained);
+      } else if (m.type === 'add') {
         if (buf.length < cfg.CAP) buf.push(m.s);
         else buf[Math.floor(Math.random() * cfg.CAP)] = m.s;
       } else if (m.type === 'predict' && model) {
@@ -148,13 +183,14 @@
       }
     };
 
-    start().catch(e => postMessage({ type: 'error', text: e.message }));
+    self.startWith = trained => start(trained).catch(e => postMessage({ type: 'error', text: e.message }));
   };
 
   // Start the worker once; true when the network is ready.
   function ready() {
     if (st.status === 'ready') return true;
-    if (worker || !L.ON) return false;
+    const trained = L.RUN && S.roadnetWeights;
+    if (worker || !(L.ON || trained)) return false;
     st.status = 'starting';
     const src = `self.build = ${S.roadnet.build.toString()};\n(${workerMain.toString()})(${JSON.stringify(L)}, ${H}, ${W});`;
     try {
@@ -164,10 +200,12 @@
       return false;
     }
     worker.onerror = e => { st.status = 'error: ' + e.message; };
+    worker.postMessage({ type: 'start', trained: trained || null });
     worker.onmessage = ({ data: m }) => {
       if (m.type === 'ready') {
-        Object.assign(st, { status: 'ready', steps: m.steps, backend: m.backend });
-        console.log(`[slorod] RoadNet ready in a worker (${m.backend}), ${m.params} weights, step ${m.steps}`);
+        Object.assign(st, { status: 'ready', steps: m.steps, backend: m.backend, trained: m.trained, check: m.check, on: m.trained ? false : st.on });
+        console.log(`[slorod] RoadNet ready in a worker (${m.backend}), ${m.params} weights` +
+          (m.trained ? `, trained weights loaded (check: off by ${m.check.toExponential(1)})` : `, step ${m.steps}`));
       } else if (m.type === 'step') {
         Object.assign(st, { steps: m.steps, loss: m.loss, trainMs: m.ms, buffer: m.buffer });
       } else if (m.type === 'pred') {
@@ -218,5 +256,6 @@
     Object.assign(st, { steps: 0, loss: 0, iou: 0, laneIou: 0 });
   }
 
+  S.learnPack = { frame: packFrame, mask: packMask }; // also used by the recorder
   S.learn = { ready, add, predict, toggle, reset, state: st };
 })(window.__slorodMods = window.__slorodMods || {});

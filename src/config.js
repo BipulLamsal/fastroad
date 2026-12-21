@@ -148,7 +148,9 @@
 
     // RoadNet, the neural network that learns from OpenCV while driving.
     LEARN: {
-      ON: false,           // off until it trains fast enough: in the browser's CPU worker one step takes 12-25 s
+      ON: false,           // train in the browser? Too slow (12-25 s a step in the CPU worker): train with tools/train.py
+      RUN: true,           // run the trained network (weights from tools/train.py, embedded by build.js)
+      WASM_URL: 'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-wasm@4.22.0/dist/',
       KEY: 'F10',          // pause/resume training
       TFJS_URL: 'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js',
       CAP: 600,            // replay buffer size (frames)
@@ -161,6 +163,13 @@
       PREDICT_EVERY: 2,    // offer every Nth frame to the network (skipped while it's still busy)
       SAVE_EVERY: 200,     // steps between saving the weights to the browser
       LANE_WEIGHT: 8,      // lane pixels are rare, so a missed one costs this much more
+    },
+    // Recording a training set for RoadNet (tools/recorder.py must be running).
+    RECORD: {
+      KEY: 'F6',           // start/stop recording
+      URL: 'http://127.0.0.1:8765/',
+      EVERY: 4,            // keep every Nth confident frame (neighbours are near copies)
+      BATCH: 16,           // frames per request
     },
     BEND: {
       PX: 16,            // far road this many pixels off the near road's line = sharpest bend

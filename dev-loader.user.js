@@ -16,7 +16,9 @@
 // @require      file:///home/bedgirb/Work/slorod/src/vision/track.js
 // @require      file:///home/bedgirb/Work/slorod/src/vision/lanes.js
 // @require      file:///home/bedgirb/Work/slorod/src/learn/roadnet.js
+// @require      file:///home/bedgirb/Work/slorod/src/learn/weights.js
 // @require      file:///home/bedgirb/Work/slorod/src/learn/trainer.js
+// @require      file:///home/bedgirb/Work/slorod/src/learn/record.js
 // @require      file:///home/bedgirb/Work/slorod/src/control.js
 // @require      file:///home/bedgirb/Work/slorod/src/overlay.js
 // @require      file:///home/bedgirb/Work/slorod/src/main.js

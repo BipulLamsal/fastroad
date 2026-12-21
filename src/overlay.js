@@ -150,11 +150,17 @@
 
   function nnLine() {
     const n = S.learn.state;
-    if (n.status !== 'ready') return ` RoadNet ${n.status}`;
+    const r = S.record.state;
+    const rec = r.on ? ` | REC ${r.saved} saved (${r.status})` : ` | rec off (${CFG.RECORD.KEY})`;
+    if (n.status !== 'ready') return ` RoadNet ${n.status}` + rec;
     const guess = n.drive ? ` | err ${n.drive[0] >= 0 ? '+' : ''}${n.drive[0].toFixed(2)}` : '';
+    if (n.trained) {
+      return ` RoadNet trained, ${n.backend} ${n.predMs.toFixed(0)}ms | road IoU vs OpenCV ${(n.iou * 100).toFixed(0)}%` +
+        ` | lanes ${(n.laneIou * 100).toFixed(0)}%` + guess + rec;
+    }
     return ` RoadNet ${n.on ? 'learning' : 'paused'} (${CFG.LEARN.KEY}) | step ${n.steps} | loss ${n.loss.toFixed(3)}` +
       ` | road IoU ${(n.iou * 100).toFixed(0)}% | lanes ${(n.laneIou * 100).toFixed(0)}% | memory ${n.buffer}/${CFG.LEARN.CAP}` +
-      guess + ` | ${n.backend} worker: look ${n.predMs.toFixed(0)}ms, learn ${n.trainMs.toFixed(0)}ms`;
+      guess + ` | ${n.backend} worker: look ${n.predMs.toFixed(0)}ms, learn ${n.trainMs.toFixed(0)}ms` + rec;
   }
 
   S.overlay = { build, draw, toggle, view };

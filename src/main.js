@@ -2,7 +2,7 @@
 // bonnet -> find the road -> follow it -> drive -> draw the debug view.
 (S => {
   'use strict';
-  const { CFG, capture, hood: Hood, plain, opencv, track, lanes, control, overlay, learn } = S;
+  const { CFG, capture, hood: Hood, plain, opencv, track, lanes, control, overlay, learn, record } = S;
   let frameNo = 0;
 
   function tick() {
@@ -44,10 +44,12 @@
     let rows = 0;
     for (const c of centers) if (c >= 0) rows++;
 
-    // RoadNet: learn from OpenCV on frames where it's confident, and look at
-    // every few frames itself.
+    // RoadNet: learn from OpenCV on frames where it's confident (and record
+    // them for training outside the browser), and look at every few frames itself.
+    const confident = useCV && !offRoad && err !== null && rows >= CFG.LEARN.MIN_ROWS;
+    if (confident) record.add(img, mask, lines, err, bend);
     if (learn.ready()) {
-      if (useCV && !offRoad && err !== null && rows >= CFG.LEARN.MIN_ROWS) learn.add(img, mask, lines, err, bend);
+      if (confident) learn.add(img, mask, lines, err, bend);
       if (frameNo % CFG.LEARN.PREDICT_EVERY === 0) learn.predict(img, useCV ? mask : null, useCV ? lines : null);
     }
     frameNo++;
@@ -81,13 +83,14 @@
       if (e.key === CFG.TOGGLE_KEY) overlay.toggle();
       if (e.key === CFG.AUTOPILOT_KEY) control.toggle(capture.getGameCanvas());
       if (e.key === CFG.LEARN.KEY) learn.toggle();
+      if (e.key === CFG.RECORD.KEY) record.toggle();
     });
 
     // Never leave a key stuck down: the loop pauses while the tab is hidden,
     // so drive() wouldn't get a chance to let go.
     document.addEventListener('visibilitychange', () => { if (document.hidden) control.setPedal(null); });
 
-    console.log('[slorod] loaded — F8: debug view, F9: autopilot, F10: pause/resume RoadNet training');
+    console.log('[slorod] loaded — F8: debug view, F9: autopilot, F10: RoadNet training, F6: record training frames');
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
