@@ -1,18 +1,22 @@
 // ==UserScript==
 // @name         slorod (dev loader)
 // @namespace    slorod
-// @version      0.5.0
+// @version      0.6.0
 // @description  runs slorod straight from the src/ files on disk, so every save is live on reload
 // @match        https://slowroads.io/*
 // @run-at       document-start
 // @grant        none
 // @require      https://docs.opencv.org/4.10.0/opencv.js
+// @require      https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js
 // @require      file:///home/bedgirb/Work/slorod/src/config.js
 // @require      file:///home/bedgirb/Work/slorod/src/capture.js
 // @require      file:///home/bedgirb/Work/slorod/src/vision/hood.js
 // @require      file:///home/bedgirb/Work/slorod/src/vision/plain.js
 // @require      file:///home/bedgirb/Work/slorod/src/vision/opencv.js
 // @require      file:///home/bedgirb/Work/slorod/src/vision/track.js
+// @require      file:///home/bedgirb/Work/slorod/src/vision/lanes.js
+// @require      file:///home/bedgirb/Work/slorod/src/learn/roadnet.js
+// @require      file:///home/bedgirb/Work/slorod/src/learn/trainer.js
 // @require      file:///home/bedgirb/Work/slorod/src/control.js
 // @require      file:///home/bedgirb/Work/slorod/src/overlay.js
 // @require      file:///home/bedgirb/Work/slorod/src/main.js

@@ -133,6 +133,35 @@
       NIGHT_KMH: 28,     // top speed when the frame is dark: headlights show bends late
       DARK: 55,          // average frame brightness below this = night
     },
+    // Lane keeping: drive in one lane instead of the middle of the road.
+    LANE: {
+      SIDE: 'left',        // 'left', 'right' or 'centre' (middle of the road, as before)
+      LINE_BRIGHT: 35,     // a marking is this much brighter than its row's road ...
+      LINE_CHROMA: 30,     // ... and this colourless
+      MIN_WIDTH: 16,       // narrower road rows are too far away to split into lanes
+      HORIZON: 44,         // row where the road's edges meet (measured from a straight road)
+      RATIO_START: 2.6,    // usual width / (row - horizon) to start from: 70 px at row 71 on a straight road
+      WIDE: 1.3,           // a frame whose road is this much wider than usual (bridge walls) doesn't teach the usual width
+      MIN_ROWS: 4,         // lane centres needed in the look-ahead band to steer by them
+      ON_ROAD_MARKS: 3,    // this many marking pixels just above the bonnet = on a road, even if it looks wall-to-wall grey
+    },
+
+    // RoadNet, the neural network that learns from OpenCV while driving.
+    LEARN: {
+      ON: false,           // off until it trains fast enough: in the browser's CPU worker one step takes 12-25 s
+      KEY: 'F10',          // pause/resume training
+      TFJS_URL: 'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js',
+      CAP: 600,            // replay buffer size (frames)
+      MIN_SAMPLES: 48,     // start training once this many frames are in
+      ADD_EVERY: 6,        // keep every Nth confident frame (neighbours are near copies)
+      MIN_ROWS: 15,        // "confident" = OpenCV tracked at least this many road rows
+      BATCH: 4,
+      LR: 0.001,           // Adam learning rate
+      TRAIN_GAP: 20,       // ms pause between training steps (it runs in a worker, so short is fine)
+      PREDICT_EVERY: 2,    // offer every Nth frame to the network (skipped while it's still busy)
+      SAVE_EVERY: 200,     // steps between saving the weights to the browser
+      LANE_WEIGHT: 8,      // lane pixels are rare, so a missed one costs this much more
+    },
     BEND: {
       PX: 16,            // far road this many pixels off the near road's line = sharpest bend
       MIN_ROWS: 10,      // fewer tracked rows than this: can't judge, use SHORT

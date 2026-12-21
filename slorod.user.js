@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         slorod — Slow Roads vision autopilot
 // @namespace    slorod
-// @version      0.5.0
+// @version      0.6.0
 // @description  drive Slow Roads from pixels: find the road in the frame, steer with the mouse, pedals with the arrow keys.
 // @match        https://slowroads.io/*
 // @run-at       document-start
 // @grant        none
 // @require      https://docs.opencv.org/4.10.0/opencv.js
+// @require      https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js
 // ==/UserScript==
 
 // Built from src/ by build.js. Edit the files in src/, not this one.
@@ -146,6 +147,35 @@
       BLIND_KMH: 20,     // speed when almost no road ahead is visible
       NIGHT_KMH: 28,     // top speed when the frame is dark: headlights show bends late
       DARK: 55,          // average frame brightness below this = night
+    },
+    // Lane keeping: drive in one lane instead of the middle of the road.
+    LANE: {
+      SIDE: 'left',        // 'left', 'right' or 'centre' (middle of the road, as before)
+      LINE_BRIGHT: 35,     // a marking is this much brighter than its row's road ...
+      LINE_CHROMA: 30,     // ... and this colourless
+      MIN_WIDTH: 16,       // narrower road rows are too far away to split into lanes
+      HORIZON: 44,         // row where the road's edges meet (measured from a straight road)
+      RATIO_START: 2.6,    // usual width / (row - horizon) to start from: 70 px at row 71 on a straight road
+      WIDE: 1.3,           // a frame whose road is this much wider than usual (bridge walls) doesn't teach the usual width
+      MIN_ROWS: 4,         // lane centres needed in the look-ahead band to steer by them
+      ON_ROAD_MARKS: 3,    // this many marking pixels just above the bonnet = on a road, even if it looks wall-to-wall grey
+    },
+
+    // RoadNet, the neural network that learns from OpenCV while driving.
+    LEARN: {
+      ON: false,           // off until it trains fast enough: in the browser's CPU worker one step takes 12-25 s
+      KEY: 'F10',          // pause/resume training
+      TFJS_URL: 'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js',
+      CAP: 600,            // replay buffer size (frames)
+      MIN_SAMPLES: 48,     // start training once this many frames are in
+      ADD_EVERY: 6,        // keep every Nth confident frame (neighbours are near copies)
+      MIN_ROWS: 15,        // "confident" = OpenCV tracked at least this many road rows
+      BATCH: 4,
+      LR: 0.001,           // Adam learning rate
+      TRAIN_GAP: 20,       // ms pause between training steps (it runs in a worker, so short is fine)
+      PREDICT_EVERY: 2,    // offer every Nth frame to the network (skipped while it's still busy)
+      SAVE_EVERY: 200,     // steps between saving the weights to the browser
+      LANE_WEIGHT: 8,      // lane pixels are rare, so a missed one costs this much more
     },
     BEND: {
       PX: 16,            // far road this many pixels off the near road's line = sharpest bend
@@ -625,6 +655,405 @@
   S.track = { follow, steerError, bendAhead };
 })(window.__slorodMods = window.__slorodMods || {});
 
+// ---- src/vision/lanes.js ----
+// Lane lines and lane keeping. Road markings are white: much brighter than
+// the asphalt around them and colourless. The centre line is the marking in
+// the middle half of the road; the lane to drive in is between it and the
+// road's edge. Also the "teacher" for RoadNet's lane head.
+(S => {
+  'use strict';
+  const { CFG } = S;
+
+  // 1 where a pixel looks like a road marking: inside (or right at the edge
+  // of) the road in its row, LINE_BRIGHT brighter than that row's road, and
+  // nearly colourless.
+  function lineMask(img, mask) {
+    const { W, H } = CFG, K = CFG.LANE, d = img.data, out = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      let x0 = W, x1 = -1, sum = 0, n = 0;
+      for (let x = 0; x < W; x++) {
+        if (!mask[row + x]) continue;
+        if (x < x0) x0 = x;
+        x1 = x;
+        const i = (row + x) * 4;
+        sum += d[i] + d[i + 1] + d[i + 2];
+        n++;
+      }
+      if (n < CFG.MIN_RUN) continue;
+      const road = sum / n / 3;
+      for (let x = Math.max(0, x0 - 2); x <= Math.min(W - 1, x1 + 2); x++) {
+        const i = (row + x) * 4, r = d[i], g = d[i + 1], b = d[i + 2];
+        if ((r + g + b) / 3 > road + K.LINE_BRIGHT && Math.max(r, g, b) - Math.min(r, g, b) < K.LINE_CHROMA) out[row + x] = 1;
+      }
+    }
+    return out;
+  }
+
+  // How wide the road normally is in the picture. A road's width grows in
+  // proportion to the distance below the horizon, so width / (row - horizon)
+  // is about one number for every row. Learned slowly, and only from frames
+  // where it doesn't suddenly jump: on a bridge the grey concrete walls look
+  // like road and make it ~2x wider, and those frames must not teach it.
+  let ratio = CFG.LANE.RATIO_START;
+  function expectedWidth(centers, widths) {
+    const { H } = CFG, hz = CFG.LANE.HORIZON, rs = [];
+    for (let y = 0; y < H; y++) if (centers[y] >= 0 && y > hz + 4) rs.push(widths[y] / (y - hz));
+    if (rs.length >= CFG.LANE.MIN_ROWS) {
+      rs.sort((a, b) => a - b);
+      const r = rs[rs.length >> 1];
+      if (ratio === null) ratio = r;
+      else if (r < ratio * CFG.LANE.WIDE) ratio += (r - ratio) * 0.02;
+    }
+    return y => (ratio === null ? null : ratio * (y - hz));
+  }
+
+  // Middle of the lane we drive in, per row (-1 where there's no centre line
+  // to go by: single-track roads, a gap in the dashes). The centre line is
+  // the markings within a quarter road width of the road's middle; our lane's
+  // middle is a quarter of the *expected* road width beside it. Using the
+  // road's measured edges instead put the lane on the bridge wall.
+  function laneCenters(lines, centers, widths) {
+    const { W, H } = CFG, side = CFG.LANE.SIDE, out = new Int16Array(H).fill(-1);
+    const exp = expectedWidth(centers, widths);
+    for (let y = 0; y < H; y++) {
+      const ew = exp(y);
+      if (centers[y] < 0 || ew === null || ew < CFG.LANE.MIN_WIDTH) continue;
+      let sum = 0, n = 0;
+      for (let x = Math.max(0, Math.ceil(centers[y] - ew / 4)); x <= Math.min(W - 1, Math.floor(centers[y] + ew / 4)); x++) {
+        if (lines[y * W + x]) { sum += x; n++; }
+      }
+      if (!n) continue;
+      const mid = sum / n;
+      out[y] = Math.round(side === 'left' ? mid - ew / 4 : mid + ew / 4);
+    }
+    return out;
+  }
+
+  S.lanes = { lineMask, laneCenters };
+})(window.__slorodMods = window.__slorodMods || {});
+
+// ---- src/learn/roadnet.js ----
+// RoadNet: the neural network that learns to see the road and its lanes.
+//
+// Design borrowed from two lightweight driving/segmentation papers:
+//  - TwinLiteNet / TwinLiteNet+ (2023/2024): one small encoder, separate heads
+//    for the drivable area and the lane lines, ~0.03-2 M weights.
+//  - PP-LiteSeg (2022): SPPM, a cheap pyramid-pooling block for global context
+//    (branches added, not concatenated), and UAFM, attention-weighted fusion
+//    of the decoder with the encoder's skip connections.
+//
+//   frame 48x80x3 ─ conv16 ─────────────────────────────────── e1 ─┐
+//         pool → 24x40 ─ sep24, sep24 ───────────────────── e2 ─┐   │
+//         pool → 12x20 ─ sep40, sep40 ─────────────── e3 ─┐     │   │
+//         pool →  6x10 ─ sep56                            │     │   │
+//                 │                                       │     │   │
+//   SPPM:  pool 6x10 (whole frame)  ─ 1x1 ─ up ─┐         │     │   │
+//          pool 3x5 (quarters)      ─ 1x1 ─ up ─┼ add ─ sep56 = context
+//          pool 2x2                 ─ 1x1 ─ up ─┘         │     │   │
+//                 │                                       │     │   │
+//   decoder: up, fuse(e3) ─ sep32, up, fuse(e2) ─ sep24, up, fuse(e1) ─ sep16
+//            fuse(a, b) = a·gate_a + b·gate_b, gates = sigmoid(1x1 of [a, b])  (UAFM-style)
+//                 │
+//   heads:  ├─ 1x1 sigmoid → road area 48x80
+//           ├─ 1x1 sigmoid → lane lines 48x80
+//           └─ (from context) global avg pool ─ dense32 ─ dense2 → [steering error, bend]
+//
+// Every block uses operations tf.js can train in the browser (it has no
+// gradient for dilated separable convolutions, which ASPP would need).
+// It runs at half the eye's resolution (80x48) in a Web Worker on the CPU,
+// so the game keeps the GPU and the main thread: trained on the GPU next to
+// the game, one step took 1.5 s and the game dropped to 4 fps.
+// build() is also sent as source text into the worker, so it must only use
+// its arguments (tf, shape), nothing else from this file.
+(S => {
+  'use strict';
+
+  function build(tf, shape) {
+    const L = tf.layers;
+    let k = 0;
+    const id = n => `${n}_${k++}`;
+    const sep = (x, filters) => {
+      x = L.separableConv2d({ filters, kernelSize: 3, padding: 'same', useBias: false, name: id('sep') }).apply(x);
+      x = L.batchNormalization({ name: id('bn') }).apply(x);
+      return L.reLU({ name: id('relu') }).apply(x);
+    };
+    const conv1 = (x, filters, activation = 'relu') =>
+      L.conv2d({ filters, kernelSize: 1, activation, name: id('c1') }).apply(x);
+    const pool = (x, size) => L.averagePooling2d({ poolSize: size, strides: size, name: id('pool') }).apply(x);
+    const maxp = x => L.maxPooling2d({ poolSize: 2, name: id('maxp') }).apply(x);
+    const up = (x, size) => L.upSampling2d({ size, name: id('up') }).apply(x);
+
+    // UAFM-style fusion: each input gets its own sigmoid gate computed from both.
+    const fuse = (a, b) => {
+      const ch = a.shape[a.shape.length - 1];
+      const both = L.concatenate({ name: id('cat') }).apply([a, b]);
+      const ga = conv1(both, ch, 'sigmoid'), gb = conv1(both, ch, 'sigmoid');
+      return L.add({ name: id('fuse') }).apply([
+        L.multiply({ name: id('ga') }).apply([a, ga]),
+        L.multiply({ name: id('gb') }).apply([b, gb]),
+      ]);
+    };
+
+    const { H, W } = shape;
+    const input = tf.input({ shape: [H, W, 3], name: 'frame' });
+    const e1 = L.conv2d({ filters: 16, kernelSize: 3, padding: 'same', activation: 'relu', name: 'e1' }).apply(input);
+    const e2 = sep(sep(maxp(e1), 24), 24);
+    const e3 = sep(sep(maxp(e2), 40), 40);
+    const b = sep(maxp(e3), 56); // 12x20
+
+    // SPPM: context from the whole frame, quarters and halves, added up.
+    const g = H / 8, w = W / 8;
+    const sppm = L.add({ name: 'sppm' }).apply([
+      up(conv1(pool(b, [g, w]), 56), [g, w]),
+      up(conv1(pool(b, [g / 2, w / 2]), 56), [g / 2, w / 2]),
+      up(conv1(pool(b, [2, 2]), 56), [2, 2]),
+    ]);
+    const context = sep(sppm, 56);
+
+    const d3 = sep(fuse(up(context, [2, 2]), conv1(e3, 56)), 32);
+    const d2 = sep(fuse(up(d3, [2, 2]), conv1(e2, 32)), 24);
+    const d1 = sep(fuse(up(d2, [2, 2]), conv1(e1, 24)), 16);
+
+    const area = L.conv2d({ filters: 1, kernelSize: 1, activation: 'sigmoid', name: 'area' }).apply(d1);
+    const lanes = L.conv2d({ filters: 1, kernelSize: 1, activation: 'sigmoid', name: 'lanes' }).apply(d1);
+    let h = L.globalAveragePooling2d({ name: 'gap' }).apply(context);
+    h = L.dense({ units: 32, activation: 'relu', name: 'drive_fc' }).apply(h);
+    const drive = L.dense({ units: 2, name: 'drive' }).apply(h);
+
+    return tf.model({ inputs: input, outputs: [area, lanes, drive], name: 'roadnet_v2' });
+  }
+
+  // The eye's 160x90 halved and padded to 48 rows, so three 2x poolings
+  // divide evenly (48/8 = 6, 80/8 = 10).
+  S.learnShape = { H: 48, W: 80 };
+  S.roadnet = { build };
+})(window.__slorodMods = window.__slorodMods || {});
+
+// ---- src/learn/trainer.js ----
+// Live training: OpenCV is the teacher. Frames where it's confident go to
+// RoadNet with OpenCV's road mask, the lane markings and the driving numbers
+// as the answers, and RoadNet trains on random batches of them while the car
+// drives.
+//
+// All of it runs in a Web Worker (a background thread) on the CPU, at half
+// resolution (80x48): the game keeps the GPU and the main thread. Trained on
+// the GPU next to the game, one step took 1.5 s and the game dropped to 4 fps.
+// The main thread only shrinks frames, posts them, and picks up predictions
+// whenever they come back; it never waits for the network.
+// Weights are saved in the browser (IndexedDB), so learning carries on across
+// reloads.
+(S => {
+  'use strict';
+  const { CFG } = S, L = CFG.LEARN;
+  const { H, W } = S.learnShape; // 48x80
+
+  const st = {
+    status: 'off', // 'starting', 'ready', 'error: ...'
+    on: L.ON,
+    steps: 0, loss: 0, iou: 0, laneIou: 0, buffer: 0, added: 0,
+    pred: null,      // Float32Array H*W, road probability per pixel (half resolution)
+    lanes: null,     // Float32Array H*W, lane-marking probability per pixel
+    drive: null,     // [err, bend] from the driving head
+    predMs: 0, trainMs: 0, backend: '',
+  };
+  let worker = null, waiting = false, sinceAdd = 0;
+
+  // The eye's 160x90 RGBA frame, halved (2x2 average) to 80x45 RGB, padded
+  // with black rows to 80x48.
+  function packFrame(img) {
+    const out = new Uint8Array(H * W * 3), d = img.data, SW = CFG.W;
+    for (let y = 0; y < CFG.H >> 1; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = ((2 * y) * SW + 2 * x) * 4, j = i + SW * 4, o = (y * W + x) * 3;
+        for (let c = 0; c < 3; c++) out[o + c] = (d[i + c] + d[i + 4 + c] + d[j + c] + d[j + 4 + c]) >> 2;
+      }
+    }
+    return out;
+  }
+  // A 160x90 0/1 mask halved: 1 if at least `need` of the 4 pixels are 1.
+  function packMask(mask, need) {
+    const out = new Uint8Array(H * W), SW = CFG.W;
+    for (let y = 0; y < CFG.H >> 1; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = (2 * y) * SW + 2 * x;
+        out[y * W + x] = (mask[i] + mask[i + 1] + mask[i + SW] + mask[i + SW + 1]) >= need ? 1 : 0;
+      }
+    }
+    return out;
+  }
+
+  // Everything below runs inside the worker. It gets RoadNet's build()
+  // as source text (self.build).
+  const workerMain = (cfg, H, W) => {
+    let tf = null, model = null, on = true, steps = 0;
+    const buf = [];
+    const SAVE = 'indexeddb://slorod-roadnet-v3', STEPS = '/slorod-roadnet-steps';
+
+    function compile(m) {
+      const area = (yt, yp) => tf.metrics.binaryCrossentropy(yt, yp).mean([1, 2]);
+      const lanes = (yt, yp) => tf.tidy(() => {
+        const p = yp.clipByValue(1e-6, 1 - 1e-6);
+        const pos = yt.mul(p.log()).mul(cfg.LANE_WEIGHT), neg = tf.scalar(1).sub(yt).mul(tf.scalar(1).sub(p).log());
+        return pos.add(neg).neg().mean([1, 2, 3]);
+      });
+      const drive = (yt, yp) => tf.losses.meanSquaredError(yt, yp, undefined, tf.Reduction.NONE).mean(1);
+      m.compile({ optimizer: tf.train.adam(cfg.LR), loss: [area, lanes, drive] });
+    }
+
+    function iou(p, t) {
+      let both = 0, either = 0;
+      for (let i = 0; i < p.length; i++) {
+        const a = p[i] > 0.5, b = t[i] === 1;
+        if (a && b) both++;
+        if (a || b) either++;
+      }
+      return either ? both / either : null;
+    }
+
+    async function loadSteps() {
+      try { const r = await (await caches.open('slorod')).match(STEPS); return r ? Number(await r.text()) : 0; } catch { return 0; }
+    }
+
+    async function start() {
+      importScripts(cfg.TFJS_URL);
+      tf = self.tf;
+      await tf.setBackend('cpu');
+      await tf.ready();
+      try {
+        model = await tf.loadLayersModel(SAVE);
+        steps = await loadSteps();
+      } catch {
+        model = self.build(tf, { H, W });
+      }
+      compile(model);
+      postMessage({ type: 'ready', steps, params: model.countParams(), backend: tf.getBackend() });
+      train();
+    }
+
+    async function train() {
+      while (true) {
+        await new Promise(r => setTimeout(r, cfg.TRAIN_GAP));
+        if (!on || buf.length < cfg.MIN_SAMPLES) continue;
+        const t0 = performance.now(), B = cfg.BATCH, n = H * W;
+        const xs = new Uint8Array(B * n * 3), ms = new Uint8Array(B * n), ls = new Uint8Array(B * n), ds = new Float32Array(B * 2);
+        for (let k = 0; k < B; k++) {
+          const s = buf[Math.floor(Math.random() * buf.length)];
+          xs.set(s.x, k * n * 3); ms.set(s.m, k * n); ls.set(s.l, k * n); ds.set(s.d, k * 2);
+        }
+        const x = tf.tidy(() => tf.tensor4d(xs, [B, H, W, 3], 'int32').toFloat().div(255));
+        const y = tf.tidy(() => tf.tensor4d(ms, [B, H, W, 1], 'int32').toFloat());
+        const l = tf.tidy(() => tf.tensor4d(ls, [B, H, W, 1], 'int32').toFloat());
+        const d = tf.tensor2d(ds, [B, 2]);
+        const loss = await model.trainOnBatch(x, [y, l, d]);
+        tf.dispose([x, y, l, d]);
+        steps++;
+        postMessage({ type: 'step', steps, loss: Array.isArray(loss) ? loss[0] : loss, ms: performance.now() - t0, buffer: buf.length });
+        if (steps % cfg.SAVE_EVERY === 0) {
+          try {
+            await model.save(SAVE);
+            await (await caches.open('slorod')).put(STEPS, new Response(String(steps)));
+          } catch (e) { postMessage({ type: 'log', text: 'save failed: ' + e.message }); }
+        }
+      }
+    }
+
+    onmessage = ({ data: m }) => {
+      if (m.type === 'add') {
+        if (buf.length < cfg.CAP) buf.push(m.s);
+        else buf[Math.floor(Math.random() * cfg.CAP)] = m.s;
+      } else if (m.type === 'predict' && model) {
+        const t0 = performance.now();
+        const [a, l, d] = tf.tidy(() => model.predict(tf.tensor4d(m.x, [1, H, W, 3], 'int32').toFloat().div(255)).map(t => t.dataSync()));
+        postMessage({
+          type: 'pred', area: a, lanes: l, drive: Array.from(d), ms: performance.now() - t0,
+          iou: m.m ? iou(a, m.m) : null, laneIou: m.l ? iou(l, m.l) : null,
+        }, [a.buffer, l.buffer]);
+      } else if (m.type === 'predict') {
+        postMessage({ type: 'pred', area: null, lanes: null, drive: null, ms: 0, iou: null, laneIou: null });
+      } else if (m.type === 'pause') {
+        on = m.on;
+      } else if (m.type === 'reset' && tf) {
+        tf.io.removeModel(SAVE).catch(() => {});
+        model = self.build(tf, { H, W });
+        compile(model);
+        steps = 0;
+      }
+    };
+
+    start().catch(e => postMessage({ type: 'error', text: e.message }));
+  };
+
+  // Start the worker once; true when the network is ready.
+  function ready() {
+    if (st.status === 'ready') return true;
+    if (worker || !L.ON) return false;
+    st.status = 'starting';
+    const src = `self.build = ${S.roadnet.build.toString()};\n(${workerMain.toString()})(${JSON.stringify(L)}, ${H}, ${W});`;
+    try {
+      worker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+    } catch (e) {
+      st.status = 'error: no worker (' + e.message + ')';
+      return false;
+    }
+    worker.onerror = e => { st.status = 'error: ' + e.message; };
+    worker.onmessage = ({ data: m }) => {
+      if (m.type === 'ready') {
+        Object.assign(st, { status: 'ready', steps: m.steps, backend: m.backend });
+        console.log(`[slorod] RoadNet ready in a worker (${m.backend}), ${m.params} weights, step ${m.steps}`);
+      } else if (m.type === 'step') {
+        Object.assign(st, { steps: m.steps, loss: m.loss, trainMs: m.ms, buffer: m.buffer });
+      } else if (m.type === 'pred') {
+        waiting = false;
+        if (!m.area) return;
+        Object.assign(st, { pred: m.area, lanes: m.lanes, drive: m.drive, predMs: m.ms });
+        if (m.iou !== null) st.iou += (m.iou - st.iou) * 0.05;
+        if (m.laneIou !== null) st.laneIou += (m.laneIou - st.laneIou) * 0.05;
+      } else if (m.type === 'error') {
+        st.status = 'error: ' + m.text;
+        console.error('[slorod] RoadNet:', m.text);
+      } else if (m.type === 'log') {
+        console.log('[slorod] RoadNet:', m.text);
+      }
+    };
+    return false;
+  }
+
+  // A confident OpenCV frame: keep every ADD_EVERY-th (neighbours are near
+  // copies). The worker replaces a random old one when its buffer is full,
+  // so it keeps a mix of everything it has driven through.
+  function add(img, mask, lines, err, bend) {
+    if (st.status !== 'ready' || ++sinceAdd < L.ADD_EVERY) return;
+    sinceAdd = 0;
+    const s = { x: packFrame(img), m: packMask(mask, 2), l: packMask(lines, 1), d: [err, bend] };
+    worker.postMessage({ type: 'add', s }, [s.x.buffer, s.m.buffer, s.l.buffer]);
+    st.added++;
+  }
+
+  // Ask the network to look at this frame (if it isn't busy with the last
+  // one). With the teacher's masks, it also scores how well they agree.
+  function predict(img, teacher, teacherLines) {
+    if (st.status !== 'ready' || waiting) return;
+    waiting = true;
+    const x = packFrame(img), m = teacher ? packMask(teacher, 2) : null, l = teacherLines ? packMask(teacherLines, 1) : null;
+    worker.postMessage({ type: 'predict', x, m, l }, [x.buffer, ...(m ? [m.buffer] : []), ...(l ? [l.buffer] : [])]);
+  }
+
+  function toggle() {
+    st.on = !st.on;
+    if (worker) worker.postMessage({ type: 'pause', on: st.on });
+    console.log(`[slorod] RoadNet training ${st.on ? 'on' : 'paused'}`);
+  }
+
+  // Start again from scratch (wipes the saved weights).
+  function reset() {
+    if (worker) worker.postMessage({ type: 'reset' });
+    Object.assign(st, { steps: 0, loss: 0, iou: 0, laneIou: 0 });
+  }
+
+  S.learn = { ready, add, predict, toggle, reset, state: st };
+})(window.__slorodMods = window.__slorodMods || {});
+
 // ---- src/control.js ----
 // Driving: turn what vision found into inputs. Steering with the game's mouse
 // control, throttle and brake with the arrow keys, target speed from bends,
@@ -746,7 +1175,7 @@
   'use strict';
   const { CFG } = S;
 
-  let box, octx, bctx, stats;
+  let box, octx, bctx, nctx, stats;
   const view = { visible: true };
   const ARROWS = { THROTTLE: '↑', BRAKE: '↓' };
   let frames = 0, lastT = performance.now(), fps = 0;
@@ -780,12 +1209,17 @@
       color: '#0f0',
       pointerEvents: 'none',     // clicks pass through to the game
     });
-    const frame = canvas(2), bev = canvas(1, { marginTop: '4px' });
+    const frame = canvas(2), bev = canvas(1), nn = canvas(1);
     octx = frame.getContext('2d');
     bctx = bev.getContext('2d');
+    nctx = nn.getContext('2d');
+    // Bird's-eye road (OpenCV) and what RoadNet sees, side by side under the frame.
+    const row = document.createElement('div');
+    Object.assign(row.style, { display: 'flex', gap: '4px', marginTop: '4px' });
+    row.append(bev, nn);
     stats = document.createElement('div');
     stats.style.whiteSpace = 'pre'; // keep the \n line breaks
-    box.append(frame, bev, stats);
+    box.append(frame, row, stats);
     document.body.appendChild(box);
   }
 
@@ -827,6 +1261,12 @@
     octx.fillStyle = '#f00';
     for (let y = 0; y < H; y++) if (centers[y] >= 0) octx.fillRect(centers[y], y, 1, 1);
 
+    // Lane markings in yellow, the middle of our lane in blue.
+    octx.fillStyle = '#ff0';
+    for (let p = 0; p < W * H; p++) if (f.lines[p]) octx.fillRect(p % W, (p / W) | 0, 1, 1);
+    octx.fillStyle = '#39f';
+    for (let y = 0; y < H; y++) if (f.laneC[y] >= 0) octx.fillRect(f.laneC[y], y, 1, 1);
+
     if (err !== null) {
       const tx = Math.round(W / 2 + err * W / 2);
       octx.fillStyle = '#0f0';
@@ -834,10 +1274,28 @@
     }
   }
 
+  // What RoadNet sees: the frame dimmed, road probability painted in cyan
+  // (brighter = surer), its steering guess as a yellow tick.
+  function drawNN(img) {
+    const { W, H } = CFG, n = S.learn.state, out = nctx.createImageData(W, H), d = img.data, o = out.data;
+    for (let p = 0, i = 0; p < W * H; p++, i += 4) {
+      // The network works at half resolution: pixel (x, y) is its (x/2, y/2).
+      const h = ((((p / W) | 0) >> 1) * S.learnShape.W) + ((p % W) >> 1);
+      const q = n.pred ? n.pred[h] : 0, l = n.lanes ? n.lanes[h] : 0;
+      o[i] = d[i] * 0.35 + 255 * l; o[i + 1] = d[i + 1] * 0.35 + 220 * q + 255 * l; o[i + 2] = d[i + 2] * 0.35 + 255 * q * (1 - l); o[i + 3] = 255;
+    }
+    nctx.putImageData(out, 0, 0);
+    if (n.drive) {
+      nctx.fillStyle = '#ff0';
+      nctx.fillRect(Math.round(W / 2 + n.drive[0] * W / 2) - 1, Math.floor(H * CFG.LOOK_TOP), 3, 8);
+    }
+  }
+
   function draw(f) {
     if (!view.visible) return;
     drawFrame(f);
     if (f.useCV) S.opencv.drawBEV(bctx);
+    drawNN(f.img);
 
     frames++;
     const now = performance.now();
@@ -854,11 +1312,20 @@
       ` fps ${fps.toFixed(0)} | capture ${f.captureMs.toFixed(1)}ms | brightness ${f.bright.toFixed(0)}\n` +
       ` road colour ${Math.round(swatch.r)},${Math.round(swatch.g)},${Math.round(swatch.b)}` +
       (rejected && !f.useCV ? ` (ignoring odd samples: ${rejected})` : '') + '\n' +
-      ` hood row ${f.hood} | road ${f.rows} rows | ${road}\n` +
+      ` hood row ${f.hood} | road ${f.rows} rows | ${f.inLane ? CFG.LANE.SIDE + ' lane' : 'road middle'} | ${road}\n` +
       ` autopilot ${c.autopilot ? 'ON' : 'off'} (${CFG.AUTOPILOT_KEY})` +
       (c.autopilot ? ` | steer ${sign(c.steer)} | bend ${c.bend.toFixed(2)} | sight ${f.sight.toFixed(2)}` +
         ` | ${c.speed === null ? '? ' : c.speed.toFixed(0)}/${c.target.toFixed(0)} km/h ${ARROWS[c.pedal] || '·'}` +
-        (c.lostFor ? ` | lost ${c.lostFor}` : '') : '');
+        (c.lostFor ? ` | lost ${c.lostFor}` : '') : '') + '\n' + nnLine();
+  }
+
+  function nnLine() {
+    const n = S.learn.state;
+    if (n.status !== 'ready') return ` RoadNet ${n.status}`;
+    const guess = n.drive ? ` | err ${n.drive[0] >= 0 ? '+' : ''}${n.drive[0].toFixed(2)}` : '';
+    return ` RoadNet ${n.on ? 'learning' : 'paused'} (${CFG.LEARN.KEY}) | step ${n.steps} | loss ${n.loss.toFixed(3)}` +
+      ` | road IoU ${(n.iou * 100).toFixed(0)}% | lanes ${(n.laneIou * 100).toFixed(0)}% | memory ${n.buffer}/${CFG.LEARN.CAP}` +
+      guess + ` | ${n.backend} worker: look ${n.predMs.toFixed(0)}ms, learn ${n.trainMs.toFixed(0)}ms`;
   }
 
   S.overlay = { build, draw, toggle, view };
@@ -869,7 +1336,8 @@
 // bonnet -> find the road -> follow it -> drive -> draw the debug view.
 (S => {
   'use strict';
-  const { CFG, capture, hood: Hood, plain, opencv, track, control, overlay } = S;
+  const { CFG, capture, hood: Hood, plain, opencv, track, lanes, control, overlay, learn } = S;
+  let frameNo = 0;
 
   function tick() {
     const game = capture.getGameCanvas();
@@ -884,20 +1352,43 @@
     const patch = Hood.patch(hood);
 
     const useCV = CFG.VISION === 'opencv' && opencv.ready();
-    const { mask, offRoad } = useCV ? opencv.detect(img, hood, patch) : plain.detect(img, patch);
+    let { mask, offRoad } = useCV ? opencv.detect(img, hood, patch) : plain.detect(img, patch);
     const { centers, widths } = track.follow(mask, hood);
     const se = track.steerError(centers, hood);
-    const err = offRoad ? null : se.err;
+
+    // Lane keeping: steer by the middle of our lane where the centre line can
+    // be seen in the look-ahead band, else by the middle of the road.
+    const lines = lanes.lineMask(img, mask);
+    // "Off road" means the road colour fills the whole width near the car.
+    // That also happens on bridges with grey concrete walls, but those have
+    // white edge lines and a field never does: markings near the car = on road.
+    let marks = 0;
+    for (let p = patch.y0 * CFG.W; p < hood * CFG.W; p++) marks += lines[p];
+    if (offRoad && marks >= CFG.LANE.ON_ROAD_MARKS) offRoad = false;
+    const laneC = lanes.laneCenters(lines, centers, widths);
+    let laneRows = 0;
+    for (let y = Math.floor(CFG.H * CFG.LOOK_TOP); y < Math.floor(CFG.H * CFG.LOOK_BOTTOM); y++) if (laneC[y] >= 0) laneRows++;
+    const inLane = CFG.LANE.SIDE !== 'centre' && laneRows >= CFG.LANE.MIN_ROWS;
+    const steerBy = inLane ? track.steerError(laneC, hood).err : se.err;
+    const err = offRoad ? null : steerBy;
     const bend = useCV ? opencv.bend(centers, widths, hood) : track.bendAhead(centers);
 
     control.drive({ err, bend, sight: se.sight, bright }, game);
 
     let rows = 0;
     for (const c of centers) if (c >= 0) rows++;
+
+    // RoadNet: learn from OpenCV on frames where it's confident, and look at
+    // every few frames itself.
+    if (learn.ready()) {
+      if (useCV && !offRoad && err !== null && rows >= CFG.LEARN.MIN_ROWS) learn.add(img, mask, lines, err, bend);
+      if (frameNo % CFG.LEARN.PREDICT_EVERY === 0) learn.predict(img, useCV ? mask : null, useCV ? lines : null);
+    }
+    frameNo++;
     // Road colour swatch: the plain detector's learned colour, or (OpenCV)
     // just this frame's patch.
     const swatch = useCV ? plain.sampleRoad(img, patch) : plain.state.ref;
-    overlay.draw({ img, mask, centers, err, hood, patch, swatch, useCV, offRoad, rows,
+    overlay.draw({ img, mask, centers, err, hood, patch, swatch, useCV, offRoad, rows, lines, laneC, inLane,
       sight: se.sight, bright, captureMs, game });
 
     // Latest results, for poking around in the console: window.slorod.err etc.
@@ -923,13 +1414,14 @@
       if (!e.isTrusted) return;
       if (e.key === CFG.TOGGLE_KEY) overlay.toggle();
       if (e.key === CFG.AUTOPILOT_KEY) control.toggle(capture.getGameCanvas());
+      if (e.key === CFG.LEARN.KEY) learn.toggle();
     });
 
     // Never leave a key stuck down: the loop pauses while the tab is hidden,
     // so drive() wouldn't get a chance to let go.
     document.addEventListener('visibilitychange', () => { if (document.hidden) control.setPedal(null); });
 
-    console.log('[slorod] loaded — F8: debug view, F9: autopilot');
+    console.log('[slorod] loaded — F8: debug view, F9: autopilot, F10: pause/resume RoadNet training');
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);

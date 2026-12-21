@@ -4,7 +4,7 @@
   'use strict';
   const { CFG } = S;
 
-  let box, octx, bctx, stats;
+  let box, octx, bctx, nctx, stats;
   const view = { visible: true };
   const ARROWS = { THROTTLE: '↑', BRAKE: '↓' };
   let frames = 0, lastT = performance.now(), fps = 0;
@@ -38,12 +38,17 @@
       color: '#0f0',
       pointerEvents: 'none',     // clicks pass through to the game
     });
-    const frame = canvas(2), bev = canvas(1, { marginTop: '4px' });
+    const frame = canvas(2), bev = canvas(1), nn = canvas(1);
     octx = frame.getContext('2d');
     bctx = bev.getContext('2d');
+    nctx = nn.getContext('2d');
+    // Bird's-eye road (OpenCV) and what RoadNet sees, side by side under the frame.
+    const row = document.createElement('div');
+    Object.assign(row.style, { display: 'flex', gap: '4px', marginTop: '4px' });
+    row.append(bev, nn);
     stats = document.createElement('div');
     stats.style.whiteSpace = 'pre'; // keep the \n line breaks
-    box.append(frame, bev, stats);
+    box.append(frame, row, stats);
     document.body.appendChild(box);
   }
 
@@ -85,6 +90,12 @@
     octx.fillStyle = '#f00';
     for (let y = 0; y < H; y++) if (centers[y] >= 0) octx.fillRect(centers[y], y, 1, 1);
 
+    // Lane markings in yellow, the middle of our lane in blue.
+    octx.fillStyle = '#ff0';
+    for (let p = 0; p < W * H; p++) if (f.lines[p]) octx.fillRect(p % W, (p / W) | 0, 1, 1);
+    octx.fillStyle = '#39f';
+    for (let y = 0; y < H; y++) if (f.laneC[y] >= 0) octx.fillRect(f.laneC[y], y, 1, 1);
+
     if (err !== null) {
       const tx = Math.round(W / 2 + err * W / 2);
       octx.fillStyle = '#0f0';
@@ -92,10 +103,28 @@
     }
   }
 
+  // What RoadNet sees: the frame dimmed, road probability painted in cyan
+  // (brighter = surer), its steering guess as a yellow tick.
+  function drawNN(img) {
+    const { W, H } = CFG, n = S.learn.state, out = nctx.createImageData(W, H), d = img.data, o = out.data;
+    for (let p = 0, i = 0; p < W * H; p++, i += 4) {
+      // The network works at half resolution: pixel (x, y) is its (x/2, y/2).
+      const h = ((((p / W) | 0) >> 1) * S.learnShape.W) + ((p % W) >> 1);
+      const q = n.pred ? n.pred[h] : 0, l = n.lanes ? n.lanes[h] : 0;
+      o[i] = d[i] * 0.35 + 255 * l; o[i + 1] = d[i + 1] * 0.35 + 220 * q + 255 * l; o[i + 2] = d[i + 2] * 0.35 + 255 * q * (1 - l); o[i + 3] = 255;
+    }
+    nctx.putImageData(out, 0, 0);
+    if (n.drive) {
+      nctx.fillStyle = '#ff0';
+      nctx.fillRect(Math.round(W / 2 + n.drive[0] * W / 2) - 1, Math.floor(H * CFG.LOOK_TOP), 3, 8);
+    }
+  }
+
   function draw(f) {
     if (!view.visible) return;
     drawFrame(f);
     if (f.useCV) S.opencv.drawBEV(bctx);
+    drawNN(f.img);
 
     frames++;
     const now = performance.now();
@@ -112,11 +141,20 @@
       ` fps ${fps.toFixed(0)} | capture ${f.captureMs.toFixed(1)}ms | brightness ${f.bright.toFixed(0)}\n` +
       ` road colour ${Math.round(swatch.r)},${Math.round(swatch.g)},${Math.round(swatch.b)}` +
       (rejected && !f.useCV ? ` (ignoring odd samples: ${rejected})` : '') + '\n' +
-      ` hood row ${f.hood} | road ${f.rows} rows | ${road}\n` +
+      ` hood row ${f.hood} | road ${f.rows} rows | ${f.inLane ? CFG.LANE.SIDE + ' lane' : 'road middle'} | ${road}\n` +
       ` autopilot ${c.autopilot ? 'ON' : 'off'} (${CFG.AUTOPILOT_KEY})` +
       (c.autopilot ? ` | steer ${sign(c.steer)} | bend ${c.bend.toFixed(2)} | sight ${f.sight.toFixed(2)}` +
         ` | ${c.speed === null ? '? ' : c.speed.toFixed(0)}/${c.target.toFixed(0)} km/h ${ARROWS[c.pedal] || '·'}` +
-        (c.lostFor ? ` | lost ${c.lostFor}` : '') : '');
+        (c.lostFor ? ` | lost ${c.lostFor}` : '') : '') + '\n' + nnLine();
+  }
+
+  function nnLine() {
+    const n = S.learn.state;
+    if (n.status !== 'ready') return ` RoadNet ${n.status}`;
+    const guess = n.drive ? ` | err ${n.drive[0] >= 0 ? '+' : ''}${n.drive[0].toFixed(2)}` : '';
+    return ` RoadNet ${n.on ? 'learning' : 'paused'} (${CFG.LEARN.KEY}) | step ${n.steps} | loss ${n.loss.toFixed(3)}` +
+      ` | road IoU ${(n.iou * 100).toFixed(0)}% | lanes ${(n.laneIou * 100).toFixed(0)}% | memory ${n.buffer}/${CFG.LEARN.CAP}` +
+      guess + ` | ${n.backend} worker: look ${n.predMs.toFixed(0)}ms, learn ${n.trainMs.toFixed(0)}ms`;
   }
 
   S.overlay = { build, draw, toggle, view };
