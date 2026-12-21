@@ -3,8 +3,8 @@
 A userscript that will (eventually) drive the car in [Slow Roads](https://slowroads.io)
 by looking at the screen, the same way you do: no game internals, just pixels.
 
-So far: grab frames from the game, find the road in them, and work out which way
-to steer. It doesn't press any keys yet.
+It grabs frames from the game, finds the road in them, works out which way to
+steer, and drives with the arrow keys: steering, throttle and brakes.
 
 ## Install
 
@@ -12,6 +12,8 @@ to steer. It doesn't press any keys yet.
 2. Add `slorod.user.js` as a new script.
 3. Open slowroads.io. A small green-on-black box appears top-right.
 4. Press **F8** to hide/show it.
+5. Press **F9** to turn the autopilot on or off. It starts off. Keep your hands
+   off the arrow keys while it drives, or your presses and its presses mix.
 
 ## How it works
 
@@ -62,6 +64,28 @@ road is still followed past the car, which splits it in two at the bottom.
 and compare it to the middle of the screen: -1 means the road is far left, +1 far
 right, 0 straight ahead.
 
+**Driving.** The arrow keys are only on or off, so gentle steering and part
+throttle are done by tapping: a key is held on a share of the frames. Steering and
+pedals are handled separately, so it can steer and accelerate at the same time.
+The error is smoothed over a few frames first so it doesn't jitter.
+
+| error | steering | pedals |
+|---|---|---|
+| 0 | none | throttle 60% of frames |
+| 0.1 | 15% | throttle 48% |
+| 0.3 | 45% | throttle 25% |
+| 0.45 | 68% | throttle 6% |
+| 0.7+ | held | **brake** 40% |
+
+When the road is lost it lets go of everything and coasts.
+The script can't see the speed, so it's "less throttle in bends", not a target speed.
+
+The keys are fake `KeyboardEvent`s sent to the focused element, with the old
+`keyCode`/`which` set too, for games that still read those.
+
+Keys are released when the autopilot is turned off, when the road is lost, and
+when the tab is hidden, so a key never stays stuck down.
+
 **Debug view.** The overlay shows the captured frame at 2×, pixelated, with:
 - road pixels tinted magenta
 - the bonnet edge in cyan, the sample patch outlined in orange, and the current
@@ -72,7 +96,8 @@ right, 0 straight ahead.
 
 Plus stats: game vs. eye size, capture rate and time, average brightness (near 0
 means black frames, so the WebGL patch failed), the road colour, the bonnet row,
-how many rows of road were found, and the steering error.
+how many rows of road were found, the steering error, and the autopilot state: steering share, gas or brake share,
+and which keys are down right now.
 
 `window.slorod` holds the latest `frame`, `mask`, `centers`, `err`, `hood` and `roadRef` for poking
 around in the console.
@@ -95,6 +120,14 @@ In `CFG` at the top of the script:
 | `HOOD.MAX_CHROMA`, `HOOD.MIN_BRIGHT` | 12, 200 | what the bonnet looks like |
 | `SCAN_TOP` | 0.42 | highest row to search (fraction of height) |
 | `LOOK_TOP`, `LOOK_BOTTOM` | 0.55, 0.75 | rows used for the steering error |
+| `AUTOPILOT_KEY` | `F9` | autopilot on/off |
+| `KEYS` | arrows | which keys steer, accelerate and brake |
+| `STEER.GAIN` | 1.5 | error → share of frames the key is held |
+| `STEER.DEAD_ZONE` | 0.04 | ignore errors smaller than this |
+| `STEER.SMOOTH` | 0.3 | how fast steering follows the error |
+| `PEDAL.THROTTLE` | 0.6 | throttle share on a straight |
+| `PEDAL.BRAKE_ABOVE` | 0.5 | brake when the error is bigger than this |
+| `PEDAL.BRAKE` | 0.4 | brake share while braking |
 | `MIN_RUN` | 3 | ignore road-coloured patches narrower than this |
 | `MAX_JUMP` | 20 | how far the road can shift between rows |
 | `MAX_MISSES` | 4 | rows without road before tracking stops |
@@ -104,4 +137,6 @@ Tune the tolerances by watching the magenta tint: if grass turns magenta, lower
 
 ## Next
 
-Press the keys: turn the steering error into left/right input.
+- Check how the game reacts to the fake key presses, then tune `STEER.GAIN` and `PEDAL`.
+- Read the speed off the screen, to aim for a speed instead of a fixed throttle.
+- Test other seasons, night and fog.

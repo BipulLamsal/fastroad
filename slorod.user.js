@@ -72,6 +72,29 @@
     MIN_RUN: 3,      // ignore road-coloured patches narrower than this (pixels)
     MAX_JUMP: 20,    // a row's road must be at most this far from the previous row's centre
     MAX_MISSES: 4,   // rows in a row with no road before we stop tracking
+
+    AUTOPILOT_KEY: 'F9', // autopilot on/off (starts off)
+
+    // Keys the autopilot presses.
+    KEYS: {
+      LEFT:     { key: 'ArrowLeft',  code: 'ArrowLeft',  keyCode: 37 },
+      RIGHT:    { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
+      THROTTLE: { key: 'ArrowUp',    code: 'ArrowUp',    keyCode: 38 },
+      BRAKE:    { key: 'ArrowDown',  code: 'ArrowDown',  keyCode: 40 },
+    },
+
+    // Keys are only on or off, so "a little left" or "half throttle" is done
+    // by tapping: the key is held on a share of the frames ("duty").
+    STEER: {
+      GAIN: 1.5,         // error -> share of frames held (err 0.4 -> 60%)
+      DEAD_ZONE: 0.04,   // errors smaller than this: don't steer at all
+      SMOOTH: 0.3,       // how fast the steering follows the error (1 = instantly)
+    },
+    PEDAL: {
+      THROTTLE: 0.6,     // throttle share on a straight; drops to 0 as the bend gets sharper
+      BRAKE_ABOVE: 0.5,  // brake when the (smoothed) error is bigger than this
+      BRAKE: 0.4,        // brake share while braking
+    },
   };
 
   // Find the game canvas once and cache it. Only search again if it was removed
@@ -239,6 +262,84 @@
     return n ? (sum / n - W / 2) / (W / 2) : null;
   }
 
+  // ---------------------------------------------------------------------------
+  // Driving: turn the error into arrow key presses (steer, throttle, brake)
+  // ---------------------------------------------------------------------------
+  let autopilot = false;  // F9
+  let errSmooth = 0;      // error smoothed over frames, so steering doesn't jitter
+
+  // Two independent "axes": steering (left/right) and pedals (throttle/brake).
+  // Each holds at most one key and remembers its tapping state.
+  const axes = {
+    steer: { held: null, acc: 0, duty: 0 },
+    pedal: { held: null, acc: 0, duty: 0 },
+  };
+
+  // Send a fake key event the same way a real one arrives: on the focused
+  // element, bubbling up to document and window. Some games still read the
+  // old keyCode/which, which the KeyboardEvent constructor can't set.
+  function sendKey(type, k) {
+    const e = new KeyboardEvent(type, { key: k.key, code: k.code, bubbles: true, cancelable: true });
+    Object.defineProperty(e, 'keyCode', { get: () => k.keyCode });
+    Object.defineProperty(e, 'which', { get: () => k.keyCode });
+    (document.activeElement || document.body).dispatchEvent(e);
+  }
+
+  // Hold one key on an axis (or none), only sending events when that changes.
+  function hold(axis, name) {
+    const a = axes[axis];
+    if (a.held === name) return;
+    if (a.held) sendKey('keyup', CFG.KEYS[a.held]);
+    if (name) sendKey('keydown', CFG.KEYS[name]);
+    a.held = name;
+  }
+
+  // Tap a key so it's down on `duty` (0..1) of the frames: add the duty every
+  // frame and press on the frames where the total passes 1.
+  // Duty 0.25 -> down 1 frame in 4, duty 1 -> down every frame.
+  function tap(axis, name, duty) {
+    const a = axes[axis];
+    a.duty = duty;
+    a.acc += duty;
+    if (a.acc >= 1) { a.acc -= 1; hold(axis, name); }
+    else hold(axis, null);
+  }
+
+  function release(axis) {
+    hold(axis, null);
+    axes[axis].acc = 0;
+    axes[axis].duty = 0;
+  }
+
+  function releaseAll() {
+    release('steer');
+    release('pedal');
+  }
+
+  // Called every frame with the steering error (-1..+1, or null if no road).
+  function drive(err) {
+    const S = CFG.STEER, P = CFG.PEDAL;
+    if (!autopilot) { releaseAll(); return; }
+
+    // Road lost: let go of everything and coast. Usually it's back in a few frames.
+    if (err === null) { releaseAll(); return; }
+
+    errSmooth += (err - errSmooth) * S.SMOOTH;
+    const mag = Math.abs(errSmooth);
+
+    // Steering: ignore tiny errors, otherwise tap harder the bigger the error.
+    if (mag < S.DEAD_ZONE) release('steer');
+    else tap('steer', errSmooth < 0 ? 'LEFT' : 'RIGHT', Math.min(1, mag * S.GAIN));
+
+    // Pedals: full throttle on straights, less the sharper the bend,
+    // and brake once the bend is sharper than BRAKE_ABOVE.
+    if (mag > P.BRAKE_ABOVE) {
+      tap('pedal', 'BRAKE', P.BRAKE);
+    } else {
+      tap('pedal', 'THROTTLE', P.THROTTLE * (1 - mag / P.BRAKE_ABOVE));
+    }
+  }
+
   let overlay, octx, stats, visible = true;
   
 function buildOverlay() {
@@ -279,6 +380,8 @@ function buildOverlay() {
   }
 
   let frames = 0, lastT = performance.now(), fps = 0;
+  const ARROWS = { LEFT: '←', RIGHT: '→', THROTTLE: '↑', BRAKE: '↓' };
+  const pct = a => `${(a.duty * 100).toFixed(0)}%`;
 
   function tick() {
     const game = getGameCanvas();
@@ -301,6 +404,8 @@ function buildOverlay() {
     let rows = 0;
     for (const c of centers) if (c >= 0) rows++;
 
+    drive(err);
+
     if (visible) {
       drawDebug(img, mask, centers, err, hood, patch);
       frames++;
@@ -313,11 +418,15 @@ function buildOverlay() {
         (rejected ? ` (ignoring odd samples: ${rejected})` : '') + '\n' +
         ` hood row ${hood} | road ${rows} rows | ` +
         (err === null ? 'no road ahead' :
-          `err ${err >= 0 ? '+' : ''}${err.toFixed(2)} ${Math.abs(err) < 0.05 ? 'straight' : err < 0 ? 'LEFT' : 'RIGHT'}`);
+          `err ${err >= 0 ? '+' : ''}${err.toFixed(2)} ${Math.abs(err) < 0.05 ? 'straight' : err < 0 ? 'LEFT' : 'RIGHT'}`) + '\n' +
+        ` autopilot ${autopilot ? 'ON' : 'off'} (${CFG.AUTOPILOT_KEY})` +
+        (autopilot ? ` | steer ${pct(axes.steer)} ${errSmooth < 0 ? '←' : '→'}` +
+          ` | ${Math.abs(errSmooth) > CFG.PEDAL.BRAKE_ABOVE ? 'brake' : 'gas'} ${pct(axes.pedal)}` +
+          ` | keys ${ARROWS[axes.steer.held] || '·'}${ARROWS[axes.pedal.held] || '·'}` : '');
     }
 
     // Expose latest results for poking around in the console: window.slorod.err etc.
-    window.slorod = { frame: img, mask, centers, err, hood, roadRef, game, CFG };
+    window.slorod = { frame: img, mask, centers, err, hood, roadRef, autopilot, axes, game, CFG };
   }
 
   // Frame with road pixels tinted magenta, the tracked centre line in red,
@@ -374,7 +483,20 @@ function buildOverlay() {
     }
 
     requestAnimationFrame(loop);
-    console.log('[slorod] loaded — press F8 to toggle the debug view');
+
+    // Autopilot on/off. Ignore our own fake events (isTrusted is false for them).
+    window.addEventListener('keydown', e => {
+      if (!e.isTrusted || e.key !== CFG.AUTOPILOT_KEY) return;
+      autopilot = !autopilot;
+      if (!autopilot) releaseAll();
+      console.log(`[slorod] autopilot ${autopilot ? 'ON' : 'off'}`);
+    });
+
+    // Never leave a key stuck down: the loop pauses while the tab is hidden,
+    // so drive() wouldn't get a chance to let go.
+    document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
+
+    console.log('[slorod] loaded — F8: debug view, F9: autopilot');
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
