@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         slorod — Slow Roads vision autopilot
 // @namespace    slorod
-// @version      0.2.0
-// @description  capture frames from the Slow Roads WebGL canvas, find the road, show a debug view.
+// @version      0.3.0
+// @description  drive Slow Roads from pixels: find the road in the frame, steer with the mouse, pedals with the arrow keys.
 // @match        https://slowroads.io/*
 // @run-at       document-start
 // @grant        none
@@ -43,6 +43,9 @@
       SMOOTH: 0.1,     // how far the reference colour moves toward each sample
       MAX_JUMP: 40,    // samples this different from the reference are ignored...
       RESET_AFTER: 60, // ...unless they keep coming for this many frames (~1s)
+                       // AND look like a road (see MAX_WIDTH)
+      MAX_WIDTH: 0.8,  // a road has edges: if the sample colour fills more than this
+                       // share of the row above the bonnet, it's a field, not a road
     },
 
     // How close a pixel must be to the road colour. Tint (R-G and G-B) and
@@ -70,30 +73,38 @@
     LOOK_TOP: 0.55,
     LOOK_BOTTOM: 0.75,
     MIN_RUN: 3,      // ignore road-coloured patches narrower than this (pixels)
+    MAX_GAP: 4,      // bridge holes this wide inside the road (centre strips, markings)
     MAX_JUMP: 20,    // a row's road must be at most this far from the previous row's centre
     MAX_MISSES: 4,   // rows in a row with no road before we stop tracking
 
     AUTOPILOT_KEY: 'F9', // autopilot on/off (starts off)
 
-    // Keys the autopilot presses.
+    // Pedal keys. They're sent to the focused element: the game ignores keys
+    // sent anywhere else (document.body didn't work).
     KEYS: {
-      LEFT:     { key: 'ArrowLeft',  code: 'ArrowLeft',  keyCode: 37 },
-      RIGHT:    { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
-      THROTTLE: { key: 'ArrowUp',    code: 'ArrowUp',    keyCode: 38 },
-      BRAKE:    { key: 'ArrowDown',  code: 'ArrowDown',  keyCode: 40 },
+      THROTTLE: { key: 'ArrowUp',   code: 'ArrowUp',   keyCode: 38 },
+      BRAKE:    { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
     },
 
-    // Keys are only on or off, so "a little left" or "half throttle" is done
-    // by tapping: the key is held on a share of the frames ("duty").
+    // Steering uses the game's mouse control (Settings > Controls > Mouse >
+    // Enable mouse control): the mouse's left/right position IS the steering
+    // angle. Arrow keys only turn the wheel while held and it straightens
+    // slowly, so key steering kept overshooting (+0.27, -0.62, +0.74, off road).
+    // With the mouse, steering = GAIN x error, set directly every frame.
     STEER: {
-      GAIN: 1.5,         // error -> share of frames held (err 0.4 -> 60%)
-      DEAD_ZONE: 0.04,   // errors smaller than this: don't steer at all
-      SMOOTH: 0.3,       // how fast the steering follows the error (1 = instantly)
+      GAIN: 1.5,         // error 0.2 -> wheel at 30% to that side
+      SMOOTH: 0.5,       // how fast the steering follows the error (1 = instantly)
+      BAR: 0.25,         // half the game's "steer bar screen width" (0.5 by default)
     },
+    // Speed is set from how much the road bends FAR ahead (rows above the
+    // look-ahead band), so the car slows before the bend, not once it's in it.
+    // Slowing on the steering error alone came too late: at 40 km/h the car was
+    // already in the bend when the error grew, and it ran wide.
     PEDAL: {
-      THROTTLE: 0.6,     // throttle share on a straight; drops to 0 as the bend gets sharper
-      BRAKE_ABOVE: 0.5,  // brake when the (smoothed) error is bigger than this
-      BRAKE: 0.4,        // brake share while braking
+      TARGET_KMH: 35,    // speed on a straight
+      MIN_KMH: 15,       // speed in the sharpest bends
+      BEND_SLOWDOWN: 2.5,// km/h target drops by this share per unit of bend (bend 0.2 -> half way)
+      BRAKE_OVER: 3,     // brake when this many km/h over target; coast in between
     },
   };
 
@@ -167,9 +178,13 @@
   // suddenly very different (we drove onto grass, a big shadow), but if they
   // keep coming, accept them: the scenery really changed, or the first
   // reference was wrong.
-  function updateRoadRef(sample) {
+  function updateRoadRef(sample, img, patch) {
     const S = CFG.SAMPLE;
     if (!roadRef || ++rejected > S.RESET_AFTER) {
+      // Only switch to the new colour if it looks like a road: it has to
+      // stop on both sides of the car. Otherwise, sitting in a field, we'd
+      // learn grass as the road colour and happily drive across it.
+      if (roadRef && !hasEdges(img, sample, patch.y0)) return;
       roadRef = { ...sample };
       rejected = 0;
       return;
@@ -177,6 +192,32 @@
     if (colourDist(sample, roadRef) > S.MAX_JUMP) return; // `rejected` already counted
     rejected = 0;
     for (const k of ['r', 'g', 'b']) roadRef[k] += (sample[k] - roadRef[k]) * S.SMOOTH;
+  }
+
+  // Is this pixel close enough to the road colour? (ref* precomputed by callers)
+  function matches(d, i, refRG, refGB, refBright) {
+    const M = CFG.MATCH, r = d[i], g = d[i + 1], b = d[i + 2];
+    return Math.abs(r - g - refRG) + Math.abs(g - b - refGB) <= M.TINT_TOL &&
+      Math.abs((r + g + b) / 3 - refBright) <= M.BRIGHT_TOL;
+  }
+
+  // Does colour `ref` stop somewhere left AND right of the centre in row y,
+  // and cover less than MAX_WIDTH of it? That's what a road looks like.
+  function hasEdges(img, ref, y) {
+    const d = img.data, rg = ref.r - ref.g, gb = ref.g - ref.b, br = (ref.r + ref.g + ref.b) / 3;
+    const W = CFG.W, row = y * W * 4, cx = W >> 1;
+    let l = cx, r = cx;
+    while (l > 0 && matches(d, row + (l - 1) * 4, rg, gb, br)) l--;
+    while (r < W - 1 && matches(d, row + (r + 1) * 4, rg, gb, br)) r++;
+    return l > 0 && r < W - 1 && r - l < CFG.SAMPLE.MAX_WIDTH * W;
+  }
+
+  // How many pixels in row y match colour `ref`.
+  function rowMatches(img, ref, y) {
+    const d = img.data, rg = ref.r - ref.g, gb = ref.g - ref.b, br = (ref.r + ref.g + ref.b) / 3;
+    let n = 0;
+    for (let x = 0, i = y * CFG.W * 4; x < CFG.W; x++, i += 4) if (matches(d, i, rg, gb, br)) n++;
+    return n;
   }
 
   // 1 for every pixel close to the road colour, 0 otherwise.
@@ -195,6 +236,8 @@
 
   // In one row, find the stretch of road pixels closest to x = near.
   // Returns { left, right, dist } or null. dist is 0 if `near` is inside it.
+  // Holes up to MAX_GAP wide are bridged, so a centre strip or lane marking
+  // doesn't split the road in two.
   function runNear(mask, y, near) {
     const W = CFG.W, row = y * W;
     let best = null, bestDist = Infinity;
@@ -202,8 +245,15 @@
     while (x < W) {
       if (!mask[row + x]) { x++; continue; }
       const left = x;
-      while (x < W && mask[row + x]) x++;
-      const right = x - 1;
+      let right = x;
+      while (x < W) {
+        if (mask[row + x]) { right = x; x++; continue; }
+        let gap = 0;
+        while (x + gap < W && !mask[row + x + gap] && gap <= CFG.MAX_GAP) gap++;
+        if (gap > CFG.MAX_GAP || x + gap >= W) break;
+        x += gap;
+      }
+      x = right + 1;
       if (right - left + 1 < CFG.MIN_RUN) continue;
       const dist = near < left ? left - near : near > right ? near - right : 0;
       if (dist < bestDist) { best = { left, right, dist }; bestDist = dist; }
@@ -262,22 +312,31 @@
     return n ? (sum / n - W / 2) / (W / 2) : null;
   }
 
+  // How much the road bends far ahead, 0 (straight) .. 1 (sharp), from the
+  // rows between SCAN_TOP and LOOK_TOP. If the road isn't found up there
+  // (a tight bend or a crest hides it), count that as sharp.
+  function bendAhead(centers) {
+    const { W, H } = CFG;
+    const y0 = Math.floor(H * CFG.SCAN_TOP), y1 = Math.floor(H * CFG.LOOK_TOP);
+    let sum = 0, n = 0;
+    for (let y = y0; y < y1; y++) if (centers[y] >= 0) { sum += centers[y]; n++; }
+    if (n < (y1 - y0) / 3) return 1;
+    return Math.min(1, Math.abs(sum / n - W / 2) / (W / 2));
+  }
+
   // ---------------------------------------------------------------------------
   // Driving: turn the error into arrow key presses (steer, throttle, brake)
   // ---------------------------------------------------------------------------
   let autopilot = false;  // F9
   let errSmooth = 0;      // error smoothed over frames, so steering doesn't jitter
+  let steer = 0;          // -1 (full left) .. +1 (full right), for the stats
+  let pedal = null;       // 'THROTTLE', 'BRAKE' or null
+  let lostFor = 0;        // frames in a row without road
+  let speed = null;       // km/h from the speedometer
+  let target = 0;         // target speed right now
 
-  // Two independent "axes": steering (left/right) and pedals (throttle/brake).
-  // Each holds at most one key and remembers its tapping state.
-  const axes = {
-    steer: { held: null, acc: 0, duty: 0 },
-    pedal: { held: null, acc: 0, duty: 0 },
-  };
-
-  // Send a fake key event the same way a real one arrives: on the focused
-  // element, bubbling up to document and window. Some games still read the
-  // old keyCode/which, which the KeyboardEvent constructor can't set.
+  // Send a fake key event to the focused element, where real ones arrive.
+  // Some games still read the old keyCode/which, which the constructor can't set.
   function sendKey(type, k) {
     const e = new KeyboardEvent(type, { key: k.key, code: k.code, bubbles: true, cancelable: true });
     Object.defineProperty(e, 'keyCode', { get: () => k.keyCode });
@@ -285,59 +344,72 @@
     (document.activeElement || document.body).dispatchEvent(e);
   }
 
-  // Hold one key on an axis (or none), only sending events when that changes.
-  function hold(axis, name) {
-    const a = axes[axis];
-    if (a.held === name) return;
-    if (a.held) sendKey('keyup', CFG.KEYS[a.held]);
+  // Hold the throttle, the brake or neither, only sending events on a change.
+  function setPedal(name) {
+    if (pedal === name) return;
+    if (pedal) sendKey('keyup', CFG.KEYS[pedal]);
     if (name) sendKey('keydown', CFG.KEYS[name]);
-    a.held = name;
+    pedal = name;
   }
 
-  // Tap a key so it's down on `duty` (0..1) of the frames: add the duty every
-  // frame and press on the frames where the total passes 1.
-  // Duty 0.25 -> down 1 frame in 4, duty 1 -> down every frame.
-  function tap(axis, name, duty) {
-    const a = axes[axis];
-    a.duty = duty;
-    a.acc += duty;
-    if (a.acc >= 1) { a.acc -= 1; hold(axis, name); }
-    else hold(axis, null);
+  // Put the "mouse" at the steering position. The game reads mousemove on
+  // its canvas (not window or document), position relative to the window.
+  function setSteer(s, game) {
+    steer = Math.max(-1, Math.min(1, s));
+    game.dispatchEvent(new MouseEvent('mousemove', {
+      clientX: innerWidth * (0.5 + CFG.STEER.BAR * steer),
+      clientY: innerHeight / 2,
+      bubbles: true,
+    }));
   }
 
-  function release(axis) {
-    hold(axis, null);
-    axes[axis].acc = 0;
-    axes[axis].duty = 0;
+  // Speed from the game's speedometer text ("40.2 KILOMETERS PER HOUR"), or null.
+  function readSpeed() {
+    for (const el of document.querySelectorAll('.stat-value')) {
+      if (/KILOMETERS PER|MILES PER/i.test(el.parentElement?.textContent || '')) {
+        const v = parseFloat(el.textContent);
+        if (!isNaN(v)) return v;
+      }
+    }
+    return null;
   }
 
-  function releaseAll() {
-    release('steer');
-    release('pedal');
+  function stop(game) {
+    setPedal(null);
+    if (game) setSteer(0, game);
+    errSmooth = 0;
   }
 
-  // Called every frame with the steering error (-1..+1, or null if no road).
-  function drive(err) {
+  let bend = 0;           // bend ahead, for the stats
+
+  // Called every frame with the steering error (-1..+1, or null if no road)
+  // and how much the road bends far ahead (0..1).
+  function drive(err, game, bendNow = 0) {
     const S = CFG.STEER, P = CFG.PEDAL;
-    if (!autopilot) { releaseAll(); return; }
+    speed = readSpeed();
+    if (!autopilot) return;
 
-    // Road lost: let go of everything and coast. Usually it's back in a few frames.
-    if (err === null) { releaseAll(); return; }
+    // No road: brake to a stop and wait. Press R yourself to get back on the
+    // road (a fake R press doesn't reset the car).
+    if (err === null) {
+      setPedal(speed > 1 ? 'BRAKE' : null);
+      lostFor++;
+      return;
+    }
+    lostFor = 0;
 
     errSmooth += (err - errSmooth) * S.SMOOTH;
-    const mag = Math.abs(errSmooth);
+    setSteer(errSmooth * S.GAIN, game);
 
-    // Steering: ignore tiny errors, otherwise tap harder the bigger the error.
-    if (mag < S.DEAD_ZONE) release('steer');
-    else tap('steer', errSmooth < 0 ? 'LEFT' : 'RIGHT', Math.min(1, mag * S.GAIN));
-
-    // Pedals: full throttle on straights, less the sharper the bend,
-    // and brake once the bend is sharper than BRAKE_ABOVE.
-    if (mag > P.BRAKE_ABOVE) {
-      tap('pedal', 'BRAKE', P.BRAKE);
-    } else {
-      tap('pedal', 'THROTTLE', P.THROTTLE * (1 - mag / P.BRAKE_ABOVE));
-    }
+    // Pedals: aim for a target speed, lower when a bend is coming.
+    // Below target: throttle. Above by more than BRAKE_OVER: brake. In between: coast.
+    // The bend estimate jumps around a bit, so drop the target fast, raise it slowly.
+    bend = bendNow > bend ? bendNow : bend + (bendNow - bend) * 0.02;
+    const slow = Math.min(1, Math.max(bend, Math.abs(errSmooth)) * P.BEND_SLOWDOWN);
+    target = P.TARGET_KMH - (P.TARGET_KMH - P.MIN_KMH) * slow;
+    if (speed === null || speed < target) setPedal('THROTTLE');
+    else if (speed > target + P.BRAKE_OVER) setPedal('BRAKE');
+    else setPedal(null);
   }
 
   let overlay, octx, stats, visible = true;
@@ -380,8 +452,7 @@ function buildOverlay() {
   }
 
   let frames = 0, lastT = performance.now(), fps = 0;
-  const ARROWS = { LEFT: '←', RIGHT: '→', THROTTLE: '↑', BRAKE: '↓' };
-  const pct = a => `${(a.duty * 100).toFixed(0)}%`;
+  const ARROWS = { THROTTLE: '↑', BRAKE: '↓' };
 
   function tick() {
     const game = getGameCanvas();
@@ -397,14 +468,19 @@ function buildOverlay() {
 
     const hood = findHood(img);
     const patch = samplePatch(hood);
-    updateRoadRef(sampleRoad(img, patch));
+    // No bonnet (title screen, menus): nothing to learn from, skip the frame.
+    if (hood >= CFG.H) { drive(null, game); return; }
+    updateRoadRef(sampleRoad(img, patch), img, patch);
     const mask = roadMask(img, roadRef);
     const centers = trackRoad(mask, hood);
-    const err = steerError(centers);
+    // If the "road" fills nearly the whole row above the bonnet, we're in a
+    // field (or the colour is wrong): don't steer on that.
+    const offRoad = rowMatches(img, roadRef, patch.y0) > CFG.SAMPLE.MAX_WIDTH * CFG.W;
+    const err = offRoad ? null : steerError(centers);
     let rows = 0;
     for (const c of centers) if (c >= 0) rows++;
 
-    drive(err);
+    drive(err, game, bendAhead(centers));
 
     if (visible) {
       drawDebug(img, mask, centers, err, hood, patch);
@@ -417,16 +493,16 @@ function buildOverlay() {
         ` road colour ${Math.round(roadRef.r)},${Math.round(roadRef.g)},${Math.round(roadRef.b)}` +
         (rejected ? ` (ignoring odd samples: ${rejected})` : '') + '\n' +
         ` hood row ${hood} | road ${rows} rows | ` +
-        (err === null ? 'no road ahead' :
+        (offRoad ? 'off road?' : err === null ? 'no road ahead' :
           `err ${err >= 0 ? '+' : ''}${err.toFixed(2)} ${Math.abs(err) < 0.05 ? 'straight' : err < 0 ? 'LEFT' : 'RIGHT'}`) + '\n' +
         ` autopilot ${autopilot ? 'ON' : 'off'} (${CFG.AUTOPILOT_KEY})` +
-        (autopilot ? ` | steer ${pct(axes.steer)} ${errSmooth < 0 ? '←' : '→'}` +
-          ` | ${Math.abs(errSmooth) > CFG.PEDAL.BRAKE_ABOVE ? 'brake' : 'gas'} ${pct(axes.pedal)}` +
-          ` | keys ${ARROWS[axes.steer.held] || '·'}${ARROWS[axes.pedal.held] || '·'}` : '');
+        (autopilot ? ` | steer ${steer >= 0 ? '+' : ''}${steer.toFixed(2)}` +
+          ` | bend ${bend.toFixed(2)} | ${speed === null ? '? ' : speed.toFixed(0)}/${target.toFixed(0)} km/h ${ARROWS[pedal] || '·'}` +
+          (lostFor ? ` | lost ${lostFor}` : '') : '');
     }
 
     // Expose latest results for poking around in the console: window.slorod.err etc.
-    window.slorod = { frame: img, mask, centers, err, hood, roadRef, autopilot, axes, game, CFG };
+    window.slorod = { frame: img, mask, centers, err, hood, roadRef, autopilot, steer, speed, pedal, game, CFG };
   }
 
   // Frame with road pixels tinted magenta, the tracked centre line in red,
@@ -488,13 +564,13 @@ function buildOverlay() {
     window.addEventListener('keydown', e => {
       if (!e.isTrusted || e.key !== CFG.AUTOPILOT_KEY) return;
       autopilot = !autopilot;
-      if (!autopilot) releaseAll();
+      if (!autopilot) stop(getGameCanvas());
       console.log(`[slorod] autopilot ${autopilot ? 'ON' : 'off'}`);
     });
 
     // Never leave a key stuck down: the loop pauses while the tab is hidden,
     // so drive() wouldn't get a chance to let go.
-    document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) setPedal(null); });
 
     console.log('[slorod] loaded — F8: debug view, F9: autopilot');
   }

@@ -4,16 +4,19 @@ A userscript that will (eventually) drive the car in [Slow Roads](https://slowro
 by looking at the screen, the same way you do: no game internals, just pixels.
 
 It grabs frames from the game, finds the road in them, works out which way to
-steer, and drives with the arrow keys: steering, throttle and brakes.
+steer, and drives: steering with the mouse, throttle and brakes with the arrow keys.
 
 ## Install
 
 1. Install a userscript manager (Tampermonkey, Violentmonkey).
 2. Add `slorod.user.js` as a new script.
 3. Open slowroads.io. A small green-on-black box appears top-right.
-4. Press **F8** to hide/show it.
-5. Press **F9** to turn the autopilot on or off. It starts off. Keep your hands
-   off the arrow keys while it drives, or your presses and its presses mix.
+4. In the game: **Settings → Controls → Mouse → Enable mouse control**. The
+   script steers through it.
+5. Press **F8** to hide/show the box.
+6. Press **F9** to turn the autopilot on or off. It starts off. While it drives,
+   keep the mouse off the game and your hands off the arrow keys, or your input
+   and its input mix.
 
 ## How it works
 
@@ -64,27 +67,36 @@ road is still followed past the car, which splits it in two at the bottom.
 and compare it to the middle of the screen: -1 means the road is far left, +1 far
 right, 0 straight ahead.
 
-**Driving.** The arrow keys are only on or off, so gentle steering and part
-throttle are done by tapping: a key is held on a share of the frames. Steering and
-pedals are handled separately, so it can steer and accelerate at the same time.
-The error is smoothed over a few frames first so it doesn't jitter.
+**Steering.** With the game's mouse control on, the mouse's left/right position
+*is* the steering angle. The script sends a fake `mousemove` to the game canvas
+every frame (the game ignores ones sent to `window` or `document`):
 
-| error | steering | pedals |
-|---|---|---|
-| 0 | none | throttle 60% of frames |
-| 0.1 | 15% | throttle 48% |
-| 0.3 | 45% | throttle 25% |
-| 0.45 | 68% | throttle 6% |
-| 0.7+ | held | **brake** 40% |
+```
+steering = 1.5 × error      (error smoothed over a couple of frames)
+mouse x  = middle of screen + steering × a quarter of the screen width
+```
 
-When the road is lost it lets go of everything and coasts.
-The script can't see the speed, so it's "less throttle in bends", not a target speed.
+Arrow-key steering was tried first and kept failing: a held key keeps turning
+the wheel further and it straightens only slowly, so every correction
+overshot (+0.27, −0.62, +0.74, off the road). With the mouse it held the road
+for over a minute, error never past ±0.14.
 
-The keys are fake `KeyboardEvent`s sent to the focused element, with the old
-`keyCode`/`which` set too, for games that still read those.
+**Pedals.** The speed comes from the game's own speedometer text. The target
+speed (35 km/h on a straight, down to 15) drops when the road bends far ahead,
+near the horizon, so the car slows before the bend instead of once it's in it.
+If the road isn't visible up there (tight bend, crest), it counts as a sharp
+bend. Below the target: throttle. More than 3 km/h over: brake.
+In between: coast. Keys are fake `KeyboardEvent`s sent to the focused element
+(the game ignores ones sent to `document.body`).
 
-Keys are released when the autopilot is turned off, when the road is lost, and
-when the tab is hidden, so a key never stays stuck down.
+**Losing the road.** If the road can't be seen, or the road colour fills almost
+the whole row above the bonnet (it's in a field), it brakes to a stop and waits.
+Press **R** yourself to put the car back on the road: a fake R press from the
+script doesn't reset it.
+
+The road colour is only re-learned from a sample that stops on both sides of
+the car, like a road does. Before, sitting in a field, it learned grass as the
+road colour and happily drove across the field.
 
 **Debug view.** The overlay shows the captured frame at 2×, pixelated, with:
 - road pixels tinted magenta
@@ -96,8 +108,8 @@ when the tab is hidden, so a key never stays stuck down.
 
 Plus stats: game vs. eye size, capture rate and time, average brightness (near 0
 means black frames, so the WebGL patch failed), the road colour, the bonnet row,
-how many rows of road were found, the steering error, and the autopilot state: steering share, gas or brake share,
-and which keys are down right now.
+how many rows of road were found, the steering error, and the autopilot state:
+steering (-1..+1), speed / target speed, pedal, and how long the road has been lost.
 
 `window.slorod` holds the latest `frame`, `mask`, `centers`, `err`, `hood` and `roadRef` for poking
 around in the console.
@@ -121,13 +133,14 @@ In `CFG` at the top of the script:
 | `SCAN_TOP` | 0.42 | highest row to search (fraction of height) |
 | `LOOK_TOP`, `LOOK_BOTTOM` | 0.55, 0.75 | rows used for the steering error |
 | `AUTOPILOT_KEY` | `F9` | autopilot on/off |
-| `KEYS` | arrows | which keys steer, accelerate and brake |
-| `STEER.GAIN` | 1.5 | error → share of frames the key is held |
-| `STEER.DEAD_ZONE` | 0.04 | ignore errors smaller than this |
-| `STEER.SMOOTH` | 0.3 | how fast steering follows the error |
-| `PEDAL.THROTTLE` | 0.6 | throttle share on a straight |
-| `PEDAL.BRAKE_ABOVE` | 0.5 | brake when the error is bigger than this |
-| `PEDAL.BRAKE` | 0.4 | brake share while braking |
+| `KEYS` | arrows | throttle, brake |
+| `STEER.GAIN` | 1.5 | error → steering |
+| `STEER.SMOOTH` | 0.5 | how fast steering follows the error |
+| `STEER.BAR` | 0.25 | half the game's "steer bar screen width" setting |
+| `PEDAL.TARGET_KMH` | 35 | speed on a straight |
+| `PEDAL.MIN_KMH` | 15 | speed in the sharpest bends |
+| `PEDAL.BEND_SLOWDOWN` | 2.5 | how fast the target drops as the road ahead bends |
+| `PEDAL.BRAKE_OVER` | 3 | brake when this far over the target |
 | `MIN_RUN` | 3 | ignore road-coloured patches narrower than this |
 | `MAX_JUMP` | 20 | how far the road can shift between rows |
 | `MAX_MISSES` | 4 | rows without road before tracking stops |
@@ -137,6 +150,4 @@ Tune the tolerances by watching the magenta tint: if grass turns magenta, lower
 
 ## Next
 
-- Check how the game reacts to the fake key presses, then tune `STEER.GAIN` and `PEDAL`.
-- Read the speed off the screen, to aim for a speed instead of a fixed throttle.
 - Test other seasons, night and fog.
