@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         slorod — Slow Roads vision autopilot
 // @namespace    slorod
-// @version      0.3.0
+// @version      0.4.0
 // @description  drive Slow Roads from pixels: find the road in the frame, steer with the mouse, pedals with the arrow keys.
 // @match        https://slowroads.io/*
 // @run-at       document-start
 // @grant        none
+// @require      https://docs.opencv.org/4.10.0/opencv.js
 // ==/UserScript==
 
 (() => {
@@ -32,6 +33,31 @@
     H: 90,           // downsampled height
     EVERY_N: 1,      // capture every Nth screen frame (1 = every frame, 2 = half)
     TOGGLE_KEY: 'F8',// show/hide debug view
+
+    // Which road detector to use: 'opencv' or 'plain' (the hand-written one).
+    // 'plain' is also used until OpenCV has loaded (a few seconds at start).
+    VISION: 'opencv',
+
+    // OpenCV detector: Lab colour + morphology + connected road blob, and a
+    // bird's-eye view to measure bends.
+    CV: {
+      // Lab separates brightness (L) from colour (a, b), which is what our
+      // hand-written "tint + brightness" check was imitating. OpenCV's 8-bit
+      // Lab: L 0-255, a and b centred on 128 (grey road ~128, grass a < 115).
+      L_TOL: 60,         // |L - road L|, wide: shade and distance change brightness
+      AB_TOL: 12,        // |a - road a| and |b - road b|
+      CLOSE: [5, 3],     // fill holes this size (centre strips, markings) ...
+      OPEN: [3, 3],      // ... then remove specks this size
+      // Bird's-eye view: a straight road's trapezoid in the 160x90 frame
+      // (measured from road edges in-game) and the rectangle it maps to.
+      BEV_SRC: [45, 71, 115, 71, 88, 50, 72, 50],
+      BEV_DST: [60, 89, 100, 89, 100, 0, 60, 0],
+      BEV_TOP: 48,       // rows above this are too close to the horizon to map
+      BEV_CURVE: 40,     // curve coefficient this big = sharpest bend
+                         // (measured: straights 0-4, bends 7-17)
+      WIDTH_OUTLIER: 1.4,// rows whose road is this much wider than expected are
+                         // leaks (shade beside the road), left out of the bend fit
+    },
 
     // The road's colour isn't fixed (biomes, seasons, time of day), so we learn
     // it every frame from a patch just above the bonnet, where the car is
@@ -280,9 +306,11 @@
 
   // Walk up from just above the bonnet, following the road.
   // centers[y] = road middle in that row, or -1 if not found.
+  let widths = new Int16Array(CFG.H); // road width per row from the last trackRoad
   function trackRoad(mask, hood) {
     const { W, H } = CFG;
     const centers = new Int16Array(H).fill(-1);
+    widths = new Int16Array(H);
     const yBottom = hood - 1;
     const yTop = Math.floor(H * CFG.SCAN_TOP);
     let prev = W / 2, found = false, misses = 0;
@@ -295,6 +323,7 @@
       if (run && (!found || run.dist <= CFG.MAX_JUMP)) {
         const c = Math.round((run.left + run.right) / 2);
         centers[y] = c;
+        widths[y] = run.right - run.left + 1;
         prev = c;
         found = true;
         misses = 0;
@@ -337,6 +366,121 @@
     let dev = 0;
     for (const [y, x] of far) dev += x - (icpt + slope * y);
     return Math.min(1, Math.abs(dev / far.length) / CFG.BEND.PX);
+  }
+
+  // ---------------------------------------------------------------------------
+  // OpenCV road detection
+  // ---------------------------------------------------------------------------
+  // OpenCV.js comes from @require. Its WebAssembly needs a moment to start, so
+  // `cvLib` stays null until it's ready and the plain detector is used meanwhile.
+  let cvLib = null, cvWaiting = false, cvMs = 0;
+  const cvm = {}; // Mats allocated once and reused every frame (they must be freed by hand)
+
+  function initOpenCV() {
+    if (cvWaiting) return;
+    const lib = typeof cv !== 'undefined' ? cv : window.cv;
+    if (!lib) return;
+    cvWaiting = true;
+    const ready = m => {
+      cvLib = m;
+      setupCV();
+      console.log('[slorod] OpenCV ready');
+    };
+    if (lib.Mat) ready(lib);
+    else if (typeof lib.then === 'function') lib.then(m => ready(m.Mat ? m : lib));
+    else lib.onRuntimeInitialized = () => ready(lib);
+  }
+
+  function setupCV() {
+    const c = cvLib, { W, H } = CFG, K = CFG.CV;
+    cvm.src = new c.Mat(H, W, c.CV_8UC4);
+    cvm.rgb = new c.Mat();
+    cvm.lab = new c.Mat();
+    cvm.lo = new c.Mat(H, W, c.CV_8UC3);
+    cvm.hi = new c.Mat(H, W, c.CV_8UC3);
+    cvm.mask = new c.Mat();
+    cvm.labels = new c.Mat();
+    cvm.bev = new c.Mat();
+    cvm.kClose = c.getStructuringElement(c.MORPH_RECT, new c.Size(K.CLOSE[0], K.CLOSE[1]));
+    cvm.kOpen = c.getStructuringElement(c.MORPH_RECT, new c.Size(K.OPEN[0], K.OPEN[1]));
+    const s = c.matFromArray(4, 1, c.CV_32FC2, K.BEV_SRC), d = c.matFromArray(4, 1, c.CV_32FC2, K.BEV_DST);
+    cvm.M = c.getPerspectiveTransform(s, d);
+    s.delete(); d.delete();
+    // Horizon row: where the trapezoid's two sides meet. A real road's width
+    // in the picture grows in proportion to (row - horizon).
+    const [x0, y0, x1, , x2, y2, x3] = K.BEV_SRC;
+    const lSlope = (x3 - x0) / (y2 - y0), rSlope = (x2 - x1) / (y2 - y0);
+    cvm.horizon = y0 + (x1 - x0) / (lSlope - rSlope);
+  }
+
+  // Road mask from OpenCV. The road colour is sampled fresh every frame (median
+  // of the patch above the bonnet, in Lab). No memory is needed: off the road
+  // the "road" blob fills the whole width and the off-road check catches it.
+  // Returns a Uint8Array (1 = road), the same shape the plain detector gives.
+  function cvRoadMask(img, hood, patch) {
+    const c = cvLib, { W, H } = CFG, K = CFG.CV, t0 = performance.now();
+    cvm.src.data.set(img.data);
+    c.cvtColor(cvm.src, cvm.rgb, c.COLOR_RGBA2RGB);
+    c.cvtColor(cvm.rgb, cvm.lab, c.COLOR_RGB2Lab);
+
+    const lab = cvm.lab.data, ch = [[], [], []];
+    for (let y = patch.y0; y <= patch.y1; y++)
+      for (let x = patch.x0; x <= patch.x1; x++) {
+        const i = (y * W + x) * 3;
+        ch[0].push(lab[i]); ch[1].push(lab[i + 1]); ch[2].push(lab[i + 2]);
+      }
+    const [L, A, B] = ch.map(median);
+    cvm.lo.setTo(new c.Scalar(L - K.L_TOL, A - K.AB_TOL, B - K.AB_TOL, 0));
+    cvm.hi.setTo(new c.Scalar(L + K.L_TOL, A + K.AB_TOL, B + K.AB_TOL, 0));
+    c.inRange(cvm.lab, cvm.lo, cvm.hi, cvm.mask);
+
+    c.morphologyEx(cvm.mask, cvm.mask, c.MORPH_CLOSE, cvm.kClose);
+    c.morphologyEx(cvm.mask, cvm.mask, c.MORPH_OPEN, cvm.kOpen);
+    // Cut at the bonnet so the blob can't run around the car.
+    cvm.mask.data.fill(0, hood * W);
+
+    // Keep only the blob the car is on: label every blob, take the one under
+    // the sample patch. Road-coloured rocks and hills elsewhere drop out.
+    c.connectedComponents(cvm.mask, cvm.labels, 4, c.CV_32S);
+    const lbl = cvm.labels.data32S, out = new Uint8Array(W * H);
+    let seed = 0;
+    for (let x = patch.x0; x <= patch.x1 && !seed; x++) seed = lbl[patch.y1 * W + x];
+    if (seed) for (let p = 0; p < W * H; p++) out[p] = lbl[p] === seed ? 1 : 0;
+    cvm.mask.data.set(out); // keep the clean blob for the bird's-eye debug view
+    cvMs = performance.now() - t0;
+    return out;
+  }
+
+  // How much the road bends ahead, 0..1, measured in the bird's-eye view:
+  // map the tracked centres from the camera picture onto the ground
+  // (perspectiveTransform), fit x = a*y^2 + b*y + c there, and use |a|.
+  // On the ground a straight road is a straight line whatever the camera does.
+  let bevFit = null; // last fit, for the debug view
+  function bendBEV(centers, hood) {
+    const c = cvLib, K = CFG.CV, pts = [];
+    // Leave out rows where the road is much wider than its neighbours suggest:
+    // width / (row - horizon) should be about the same on every row.
+    const ratios = [];
+    for (let y = K.BEV_TOP; y < hood; y++) if (centers[y] >= 0) ratios.push(widths[y] / (y - cvm.horizon));
+    const usual = ratios.length ? median(ratios.slice()) : 0;
+    for (let y = K.BEV_TOP; y < hood; y++) {
+      if (centers[y] < 0 || widths[y] / (y - cvm.horizon) > usual * K.WIDTH_OUTLIER) continue;
+      pts.push(centers[y], y);
+    }
+    const n = pts.length / 2;
+    if (n < CFG.BEND.MIN_ROWS) { bevFit = null; return CFG.BEND.SHORT; }
+    const src = c.matFromArray(n, 1, c.CV_32FC2, pts), dst = new c.Mat();
+    c.perspectiveTransform(src, dst, cvm.M);
+    const g = dst.data32F, A = new c.Mat(n, 3, c.CV_32F), Bv = new c.Mat(n, 1, c.CV_32F), sol = new c.Mat();
+    for (let i = 0; i < n; i++) {
+      const Y = g[2 * i + 1] / CFG.H;
+      A.data32F.set([Y * Y, Y, 1], 3 * i);
+      Bv.data32F[i] = g[2 * i];
+    }
+    c.solve(A, Bv, sol, c.DECOMP_SVD);
+    bevFit = Array.from(sol.data32F);
+    [src, dst, A, Bv, sol].forEach(m => m.delete());
+    return Math.min(1, Math.abs(bevFit[0]) / K.BEV_CURVE);
   }
 
   // ---------------------------------------------------------------------------
@@ -427,7 +571,7 @@
     else setPedal(null);
   }
 
-  let overlay, octx, stats, visible = true;
+  let overlay, octx, stats, visible = true, bevCanvas, bctx;
   
 function buildOverlay() {
     const box = document.createElement('div');
@@ -456,10 +600,23 @@ function buildOverlay() {
 
     octx = overlay.getContext('2d');
 
+    // Bird's-eye view of the road blob (OpenCV only), next to the frame.
+    bevCanvas = document.createElement('canvas');
+    bevCanvas.width = CFG.W;
+    bevCanvas.height = CFG.H;
+    Object.assign(bevCanvas.style, {
+      width: `${CFG.W}px`,
+      height: `${CFG.H}px`,
+      imageRendering: 'pixelated',
+      display: 'block',
+      marginTop: '4px',
+    });
+    bctx = bevCanvas.getContext('2d');
+
     stats = document.createElement('div');
     stats.style.whiteSpace = 'pre'; // keep the \n line break in the stats text
 
-    box.append(overlay, stats);
+    box.append(overlay, bevCanvas, stats);
     document.body.appendChild(box);
     window.addEventListener('keydown', e => {
       if (e.key === CFG.TOGGLE_KEY) { visible = !visible; box.style.display = visible ? '' : 'none'; }
@@ -485,25 +642,40 @@ function buildOverlay() {
     const patch = samplePatch(hood);
     // No bonnet (title screen, menus): nothing to learn from, skip the frame.
     if (hood >= CFG.H) { drive(null, game); return; }
-    updateRoadRef(sampleRoad(img, patch), img, patch);
-    const mask = roadMask(img, roadRef);
+
+    if (CFG.VISION === 'opencv' && !cvLib) initOpenCV();
+    const useCV = CFG.VISION === 'opencv' && cvLib;
+    let mask, offRoad;
+    if (useCV) {
+      roadRef = sampleRoad(img, patch); // only for the swatch in the debug view
+      mask = cvRoadMask(img, hood, patch);
+      // Off road, the "road" blob fills (nearly) the whole row above the bonnet.
+      let w = 0;
+      for (let x = 0; x < CFG.W; x++) w += mask[patch.y0 * CFG.W + x];
+      offRoad = w > CFG.SAMPLE.MAX_WIDTH * CFG.W;
+    } else {
+      updateRoadRef(sampleRoad(img, patch), img, patch);
+      mask = roadMask(img, roadRef);
+      // If the "road" fills nearly the whole row above the bonnet, we're in a
+      // field (or the colour is wrong): don't steer on that.
+      offRoad = rowMatches(img, roadRef, patch.y0) > CFG.SAMPLE.MAX_WIDTH * CFG.W;
+    }
     const centers = trackRoad(mask, hood);
-    // If the "road" fills nearly the whole row above the bonnet, we're in a
-    // field (or the colour is wrong): don't steer on that.
-    const offRoad = rowMatches(img, roadRef, patch.y0) > CFG.SAMPLE.MAX_WIDTH * CFG.W;
     const err = offRoad ? null : steerError(centers);
     let rows = 0;
     for (const c of centers) if (c >= 0) rows++;
 
-    drive(err, game, bendAhead(centers));
+    drive(err, game, useCV ? bendBEV(centers, hood) : bendAhead(centers));
 
     if (visible) {
       drawDebug(img, mask, centers, err, hood, patch);
+      if (useCV) drawBEV();
       frames++;
       const now = performance.now();
       if (now - lastT > 1000) { fps = frames * 1000 / (now - lastT); frames = 0; lastT = now; }
       stats.textContent =
-        `game ${game.width}x${game.height} | eye ${CFG.W}x${CFG.H}\n` +
+        `game ${game.width}x${game.height} | eye ${CFG.W}x${CFG.H} | ` +
+        (useCV ? `OpenCV ${cvMs.toFixed(1)}ms` : CFG.VISION === 'opencv' ? 'plain (OpenCV loading)' : 'plain') + '\n' +
         ` fps ${fps.toFixed(0)} | capture ${ms.toFixed(1)}ms | brightness ${avg.toFixed(0)}\n` +
         ` road colour ${Math.round(roadRef.r)},${Math.round(roadRef.g)},${Math.round(roadRef.b)}` +
         (rejected ? ` (ignoring odd samples: ${rejected})` : '') + '\n' +
@@ -559,6 +731,26 @@ function buildOverlay() {
       const tx = Math.round(W / 2 + err * W / 2);
       octx.fillStyle = '#0f0';
       octx.fillRect(tx - 1, lookTop, 3, lookBottom - lookTop);
+    }
+  }
+
+  // The road blob warped to a top-down view (warpPerspective), road in grey,
+  // with the fitted centre curve in red.
+  function drawBEV() {
+    const c = cvLib, { W, H } = CFG;
+    c.warpPerspective(cvm.mask, cvm.bev, cvm.M, new c.Size(W, H));
+    const out = bctx.createImageData(W, H), b = cvm.bev.data;
+    for (let p = 0; p < W * H; p++) {
+      const v = b[p] ? 140 : 20;
+      out.data.set([v, v, v, 255], p * 4);
+    }
+    bctx.putImageData(out, 0, 0);
+    if (bevFit) {
+      bctx.fillStyle = '#f00';
+      for (let y = 0; y < H; y++) {
+        const Y = y / H, x = bevFit[0] * Y * Y + bevFit[1] * Y + bevFit[2];
+        bctx.fillRect(Math.round(x), y, 1, 1);
+      }
     }
   }
 

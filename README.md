@@ -9,8 +9,10 @@ steer, and drives: steering with the mouse, throttle and brakes with the arrow k
 ## Install
 
 1. Install a userscript manager (Tampermonkey, Violentmonkey).
-2. Add `slorod.user.js` as a new script.
-3. Open slowroads.io. A small green-on-black box appears top-right.
+2. Add `slorod.user.js` as a new script. It pulls in OpenCV.js (~10 MB) with
+   `@require`; Tampermonkey downloads it once and caches it.
+3. Open slowroads.io. A small green-on-black box appears top-right. For the
+   first few seconds it says `plain (OpenCV loading)`, then `OpenCV 1.2ms`.
 4. In the game: **Settings → Controls → Mouse → Enable mouse control**. The
    script steers through it.
 5. Press **F8** to hide/show the box.
@@ -62,6 +64,34 @@ in each row it takes the stretch of road pixels nearest to where the road was in
 row below and records its middle. A row only counts if its stretch touches (or nearly
 touches) the previous position, so road-coloured patches off to the side get ignored, and the
 road is still followed past the car, which splits it in two at the bottom.
+
+**The OpenCV detector** (`VISION: 'opencv'`, the default). The hand-written
+detector above is kept as `VISION: 'plain'`, and is used while OpenCV loads.
+
+1. `cvtColor` to **Lab**. Lab splits brightness (L) from colour (a, b), which
+   is what the hand-written "tint + brightness" check was imitating.
+2. Sample the road colour fresh every frame (median of the patch above the
+   bonnet) and `inRange` around it: L ± 60 (shade and distance), a and b ± 12.
+3. `morphologyEx` **close** (fills holes like centre strips and markings), then
+   **open** (removes specks).
+4. `connectedComponents`: keep only the blob under the sample patch, the one
+   the car is on. Road-coloured hills and rocks elsewhere drop out, so no colour
+   memory is needed: off the road the blob fills the whole row and the off-road
+   check catches it.
+5. **Bird's-eye view.** `getPerspectiveTransform` maps a straight road's
+   trapezoid (measured from road edges in-game) to a rectangle seen from above.
+   The tracked road centres go through `perspectiveTransform`, and `solve` fits
+   `x = a·y² + b·y + c` to them on the ground. On the ground a straight road is a
+   straight line, so `|a|` is the bend: 0–4 on straights, 7–17 in bends, and
+   it's what sets the speed. The overlay shows the warped road blob
+   (`warpPerspective`) with the fitted curve in red.
+6. Rows where the road is much wider than it should be at that distance (a
+   road's width grows in proportion to its distance below the horizon) are
+   leaks, like shade beside the road, and are left out of the fit.
+
+All of it takes 1–2 ms a frame. Over 80 seconds of driving: average 65 km/h,
+top 76, never lost the road, steering error never past 0.27. The plain
+detector managed 52 km/h on the same settings.
 
 **Steering error.** Average the road middle over a band of rows ahead of the car
 and compare it to the middle of the screen: -1 means the road is far left, +1 far
@@ -135,6 +165,13 @@ In `CFG` at the top of the script:
 | `W`, `H` | 160, 90 | eye resolution |
 | `EVERY_N` | 1 | capture every Nth frame |
 | `TOGGLE_KEY` | `F8` | show/hide debug view |
+| `VISION` | `'opencv'` | road detector: `'opencv'` or `'plain'` |
+| `CV.L_TOL`, `CV.AB_TOL` | 60, 12 | Lab tolerances around the sampled road colour |
+| `CV.CLOSE`, `CV.OPEN` | 5×3, 3×3 | morphology kernel sizes |
+| `CV.BEV_SRC`, `CV.BEV_DST` | | straight-road trapezoid and the rectangle it maps to |
+| `CV.BEV_TOP` | 48 | rows above this are too near the horizon to map |
+| `CV.BEV_CURVE` | 40 | curve value that counts as the sharpest bend |
+| `CV.WIDTH_OUTLIER` | 1.4 | rows this much wider than expected are left out |
 | `SAMPLE.HALF_WIDTH`, `SAMPLE.ROWS` | 10, 5 | size of the road-colour patch |
 | `SAMPLE.GAP` | 2 | rows skipped right above the bonnet |
 | `SAMPLE.SMOOTH` | 0.1 | how fast the road colour follows new samples |
@@ -164,3 +201,5 @@ Tune the tolerances by watching the magenta tint: if grass turns magenta, lower
 ## Next
 
 - Test other seasons, night and fog.
+- Edge detection (`Canny` + `HoughLinesP`) for when the road and its
+  surroundings are the same colour, like a snowy road in snow.
