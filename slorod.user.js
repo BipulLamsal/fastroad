@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         slorod — Slow Roads vision autopilot
 // @namespace    slorod
-// @version      0.1.0
-// @description  capture frames from the Slow Roads WebGL canvas and show a debug view.
+// @version      0.2.0
+// @description  capture frames from the Slow Roads WebGL canvas, find the road, show a debug view.
 // @match        https://slowroads.io/*
 // @run-at       document-start
 // @grant        none
@@ -32,6 +32,46 @@
     H: 90,           // downsampled height
     EVERY_N: 1,      // capture every Nth screen frame (1 = every frame, 2 = half)
     TOGGLE_KEY: 'F8',// show/hide debug view
+
+    // The road's colour isn't fixed (biomes, seasons, time of day), so we learn
+    // it every frame from a patch just above the bonnet, where the car is
+    // driving and which is therefore always road.
+    SAMPLE: {
+      HALF_WIDTH: 10,  // patch is centre ± this many pixels
+      ROWS: 5,         // patch height
+      GAP: 2,          // rows skipped right above the bonnet (its edge blends in)
+      SMOOTH: 0.1,     // how far the reference colour moves toward each sample
+      MAX_JUMP: 40,    // samples this different from the reference are ignored...
+      RESET_AFTER: 60, // ...unless they keep coming for this many frames (~1s)
+    },
+
+    // How close a pixel must be to the road colour. Tint (R-G and G-B) and
+    // brightness are compared separately: road and grass can be equally bright
+    // but differ a lot in tint, while the same road gets lighter and darker
+    // with shade and distance.
+    // Measured in-game: road tint ~(6,14), grass ~(-2,66), bonnet brightness ~226.
+    MATCH: {
+      TINT_TOL: 25,    // |ΔR-G| + |ΔG-B|
+      BRIGHT_TOL: 50,  // |Δ brightness|
+    },
+
+    // The bonnet camera puts the car exactly at the screen's centre column, and
+    // the bonnet's top edge is where visible road starts. We find that edge
+    // every frame: walk up the centre column while pixels look like bonnet.
+    HOOD: {
+      MAX_CHROMA: 12,
+      MIN_BRIGHT: 200,
+    },
+
+    // Highest row to scan, as a fraction of the height (0 = top, 1 = bottom).
+    // Above it is sky/horizon. Scanning starts just above the bonnet.
+    SCAN_TOP: 0.42,
+    // Band of rows used to decide the steering error ("how far ahead we look").
+    LOOK_TOP: 0.55,
+    LOOK_BOTTOM: 0.75,
+    MIN_RUN: 3,      // ignore road-coloured patches narrower than this (pixels)
+    MAX_JUMP: 20,    // a row's road must be at most this far from the previous row's centre
+    MAX_MISSES: 4,   // rows in a row with no road before we stop tracking
   };
 
   // Find the game canvas once and cache it. Only search again if it was removed
@@ -41,7 +81,10 @@
   function getGameCanvas() {
     if (!gameCanvas || !gameCanvas.isConnected) {
       const all = [...document.querySelectorAll('canvas')];
-      gameCanvas = all.find(c => c !== overlay) || null;
+      // The page also has small hidden canvases (80x48), so take the biggest.
+      gameCanvas = all
+        .filter(c => c !== overlay)
+        .sort((a, b) => b.width * b.height - a.width * a.height)[0] || null;
       if (gameCanvas) {
         console.log(`[slorod] game canvas found (${all.length} canvas(es) on page, incl. ours)`);
       }
@@ -56,6 +99,144 @@
   function captureFrame(game) {
     sctx.drawImage(game, 0, 0, CFG.W, CFG.H);
     return sctx.getImageData(0, 0, CFG.W, CFG.H); // RGBA, W*H*4 bytes
+  }
+
+  // ---------------------------------------------------------------------------
+  // Road detection
+  // ---------------------------------------------------------------------------
+
+  // The sample patch, as { x0, x1, y0, y1 } (inclusive), just above the bonnet.
+  function samplePatch(hood) {
+    const S = CFG.SAMPLE, cx = CFG.W >> 1;
+    const y1 = Math.max(0, hood - 1 - S.GAP);
+    return { x0: cx - S.HALF_WIDTH, x1: cx + S.HALF_WIDTH, y0: Math.max(0, y1 - S.ROWS + 1), y1 };
+  }
+
+  function median(arr) {
+    arr.sort((a, b) => a - b);
+    return arr[arr.length >> 1];
+  }
+
+  // Median R, G and B of the patch. The median ignores a lane marking or a
+  // shadow as long as it covers less than half the patch.
+  function sampleRoad(img, patch) {
+    const d = img.data, rs = [], gs = [], bs = [];
+    for (let y = patch.y0; y <= patch.y1; y++) {
+      for (let x = patch.x0; x <= patch.x1; x++) {
+        const i = (y * CFG.W + x) * 4;
+        rs.push(d[i]); gs.push(d[i + 1]); bs.push(d[i + 2]);
+      }
+    }
+    return { r: median(rs), g: median(gs), b: median(bs) };
+  }
+
+  // How different two colours are: tint difference + brightness difference.
+  function colourDist(a, b) {
+    const tint = Math.abs((a.r - a.g) - (b.r - b.g)) + Math.abs((a.g - a.b) - (b.g - b.b));
+    const bright = Math.abs((a.r + a.g + a.b) - (b.r + b.g + b.b)) / 3;
+    return tint + bright;
+  }
+
+  // The road colour we match against, kept between frames.
+  let roadRef = null, rejected = 0;
+
+  // Move the reference a little toward the new sample. Ignore samples that are
+  // suddenly very different (we drove onto grass, a big shadow), but if they
+  // keep coming, accept them: the scenery really changed, or the first
+  // reference was wrong.
+  function updateRoadRef(sample) {
+    const S = CFG.SAMPLE;
+    if (!roadRef || ++rejected > S.RESET_AFTER) {
+      roadRef = { ...sample };
+      rejected = 0;
+      return;
+    }
+    if (colourDist(sample, roadRef) > S.MAX_JUMP) return; // `rejected` already counted
+    rejected = 0;
+    for (const k of ['r', 'g', 'b']) roadRef[k] += (sample[k] - roadRef[k]) * S.SMOOTH;
+  }
+
+  // 1 for every pixel close to the road colour, 0 otherwise.
+  function roadMask(img, ref) {
+    const d = img.data, M = CFG.MATCH;
+    const refRG = ref.r - ref.g, refGB = ref.g - ref.b, refBright = (ref.r + ref.g + ref.b) / 3;
+    const mask = new Uint8Array(CFG.W * CFG.H);
+    for (let p = 0, i = 0; p < mask.length; p++, i += 4) {
+      const r = d[i], g = d[i + 1], b = d[i + 2];
+      const tint = Math.abs(r - g - refRG) + Math.abs(g - b - refGB);
+      const bright = Math.abs((r + g + b) / 3 - refBright);
+      mask[p] = (tint <= M.TINT_TOL && bright <= M.BRIGHT_TOL) ? 1 : 0;
+    }
+    return mask;
+  }
+
+  // In one row, find the stretch of road pixels closest to x = near.
+  // Returns { left, right, dist } or null. dist is 0 if `near` is inside it.
+  function runNear(mask, y, near) {
+    const W = CFG.W, row = y * W;
+    let best = null, bestDist = Infinity;
+    let x = 0;
+    while (x < W) {
+      if (!mask[row + x]) { x++; continue; }
+      const left = x;
+      while (x < W && mask[row + x]) x++;
+      const right = x - 1;
+      if (right - left + 1 < CFG.MIN_RUN) continue;
+      const dist = near < left ? left - near : near > right ? near - right : 0;
+      if (dist < bestDist) { best = { left, right, dist }; bestDist = dist; }
+    }
+    return best;
+  }
+
+  // First row of the bonnet, found from the bottom up along the centre column.
+  // Returns H if there's no bonnet (a different camera).
+  function findHood(img) {
+    const { W, H } = CFG, d = img.data, x = W >> 1, K = CFG.HOOD;
+    let y = H - 1;
+    for (; y >= 0; y--) {
+      const i = (y * W + x) * 4, r = d[i], g = d[i + 1], b = d[i + 2];
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      if (chroma > K.MAX_CHROMA || (r + g + b) / 3 < K.MIN_BRIGHT) break;
+    }
+    return y + 1;
+  }
+
+  // Walk up from just above the bonnet, following the road.
+  // centers[y] = road middle in that row, or -1 if not found.
+  function trackRoad(mask, hood) {
+    const { W, H } = CFG;
+    const centers = new Int16Array(H).fill(-1);
+    const yBottom = hood - 1;
+    const yTop = Math.floor(H * CFG.SCAN_TOP);
+    let prev = W / 2, found = false, misses = 0;
+
+    for (let y = yBottom; y >= yTop; y--) {
+      const run = runNear(mask, y, prev);
+      // Accept the run if it touches (or nearly touches) where the road was
+      // one row down. Comparing centres instead would break where the car
+      // splits the road in two and the full road starts just above it.
+      if (run && (!found || run.dist <= CFG.MAX_JUMP)) {
+        const c = Math.round((run.left + run.right) / 2);
+        centers[y] = c;
+        prev = c;
+        found = true;
+        misses = 0;
+      } else if (found && ++misses > CFG.MAX_MISSES) {
+        break; // lost the road (horizon, a bend out of view, ...)
+      }
+    }
+    return centers;
+  }
+
+  // Average road centre in the look-ahead band, as -1 (far left) .. +1 (far right).
+  // null if we can't see the road there.
+  function steerError(centers) {
+    const { W, H } = CFG;
+    let sum = 0, n = 0;
+    for (let y = Math.floor(H * CFG.LOOK_TOP); y < Math.floor(H * CFG.LOOK_BOTTOM); y++) {
+      if (centers[y] >= 0) { sum += centers[y]; n++; }
+    }
+    return n ? (sum / n - W / 2) / (W / 2) : null;
   }
 
   let overlay, octx, stats, visible = true;
@@ -111,18 +292,74 @@ function buildOverlay() {
     for (let i = 0; i < img.data.length; i += 4) sum += img.data[i] + img.data[i + 1] + img.data[i + 2];
     const avg = sum / (img.data.length / 4) / 3;
 
+    const hood = findHood(img);
+    const patch = samplePatch(hood);
+    updateRoadRef(sampleRoad(img, patch));
+    const mask = roadMask(img, roadRef);
+    const centers = trackRoad(mask, hood);
+    const err = steerError(centers);
+    let rows = 0;
+    for (const c of centers) if (c >= 0) rows++;
+
     if (visible) {
-      octx.putImageData(img, 0, 0);
+      drawDebug(img, mask, centers, err, hood, patch);
       frames++;
       const now = performance.now();
       if (now - lastT > 1000) { fps = frames * 1000 / (now - lastT); frames = 0; lastT = now; }
       stats.textContent =
         `game ${game.width}x${game.height} | eye ${CFG.W}x${CFG.H}\n` +
-        ` fps ${fps.toFixed(0)} | capture ${ms.toFixed(1)}ms | brightness ${avg.toFixed(0)}`;
+        ` fps ${fps.toFixed(0)} | capture ${ms.toFixed(1)}ms | brightness ${avg.toFixed(0)}\n` +
+        ` road colour ${Math.round(roadRef.r)},${Math.round(roadRef.g)},${Math.round(roadRef.b)}` +
+        (rejected ? ` (ignoring odd samples: ${rejected})` : '') + '\n' +
+        ` hood row ${hood} | road ${rows} rows | ` +
+        (err === null ? 'no road ahead' :
+          `err ${err >= 0 ? '+' : ''}${err.toFixed(2)} ${Math.abs(err) < 0.05 ? 'straight' : err < 0 ? 'LEFT' : 'RIGHT'}`);
     }
 
-    // Expose latest frame for poking around in the console: window.slorod.frame
-    window.slorod = { frame: img, game, CFG };
+    // Expose latest results for poking around in the console: window.slorod.err etc.
+    window.slorod = { frame: img, mask, centers, err, hood, roadRef, game, CFG };
+  }
+
+  // Frame with road pixels tinted magenta, the tracked centre line in red,
+  // the look-ahead band in yellow, the screen middle in white, the bonnet edge in
+  // cyan, the sample patch outlined in orange with the road colour as a swatch.
+  function drawDebug(img, mask, centers, err, hood, patch) {
+    const { W, H } = CFG;
+    const out = new ImageData(new Uint8ClampedArray(img.data), W, H); // copy, keep the raw frame clean
+    const d = out.data;
+    for (let p = 0, i = 0; p < mask.length; p++, i += 4) {
+      if (!mask[p]) continue;
+      d[i] = (d[i] + 255) >> 1;
+      d[i + 1] = d[i + 1] >> 1;
+      d[i + 2] = (d[i + 2] + 255) >> 1;
+    }
+    octx.putImageData(out, 0, 0);
+
+    const lookTop = Math.floor(H * CFG.LOOK_TOP), lookBottom = Math.floor(H * CFG.LOOK_BOTTOM);
+    octx.fillStyle = '#ff03';
+    octx.fillRect(0, lookTop, W, lookBottom - lookTop);
+
+    octx.fillStyle = '#fff8';
+    octx.fillRect(W / 2, 0, 1, H);
+
+    octx.fillStyle = '#0ff';
+    octx.fillRect(0, hood, W, 1);
+
+    octx.strokeStyle = '#f80';
+    octx.lineWidth = 1;
+    octx.strokeRect(patch.x0 - 0.5, patch.y0 - 0.5, patch.x1 - patch.x0 + 2, patch.y1 - patch.y0 + 2);
+    octx.fillStyle = `rgb(${roadRef.r},${roadRef.g},${roadRef.b})`;
+    octx.fillRect(2, 2, 10, 10);
+    octx.strokeRect(1.5, 1.5, 11, 11);
+
+    octx.fillStyle = '#f00';
+    for (let y = 0; y < H; y++) if (centers[y] >= 0) octx.fillRect(centers[y], y, 1, 1);
+
+    if (err !== null) {
+      const tx = Math.round(W / 2 + err * W / 2);
+      octx.fillStyle = '#0f0';
+      octx.fillRect(tx - 1, lookTop, 3, lookBottom - lookTop);
+    }
   }
 
   function start() {
@@ -137,7 +374,7 @@ function buildOverlay() {
     }
 
     requestAnimationFrame(loop);
-    console.log('[slorod] step 1 loaded — press F8 to toggle the debug view');
+    console.log('[slorod] loaded — press F8 to toggle the debug view');
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
