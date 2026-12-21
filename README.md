@@ -20,6 +20,35 @@ steer, and drives: steering with the mouse, throttle and brakes with the arrow k
    keep the mouse off the game and your hands off the arrow keys, or your input
    and its input mix.
 
+## Code layout
+
+The code lives in `src/`, one file per job. Each file is a self-contained
+block that adds one module to a shared object and uses only what the modules
+above it export.
+
+| File | Job |
+|---|---|
+| `src/config.js` | every setting, with what was measured to pick it |
+| `src/capture.js` | keep WebGL frames readable, find the game canvas, shrink frames to 160×90 |
+| `src/vision/hood.js` | find the bonnet edge and the road sample patch above it |
+| `src/vision/plain.js` | hand-written road detector (used while OpenCV loads) |
+| `src/vision/opencv.js` | OpenCV road detector and the bird's-eye bend measure |
+| `src/vision/track.js` | follow the road up the frame; steering error, sight distance |
+| `src/control.js` | mouse steering, pedal keys, target speed |
+| `src/overlay.js` | the debug view |
+| `src/main.js` | the per-frame loop that wires them together |
+
+`node build.js` writes two userscripts from `src/`:
+
+- `slorod.user.js`: everything in one file, to install or share. Don't edit it.
+- `dev-loader.user.js`: loads the `src/` files straight from disk, so a saved
+  edit is live after reloading the game. Install it once in Tampermonkey
+  instead of `slorod.user.js`. Tampermonkey needs file access: Chrome's
+  `chrome://extensions` → Tampermonkey → Details → **Allow access to file URLs**,
+  and Tampermonkey Settings (Config mode: Advanced) → Security → **Allow scripts
+  to access local files: All local files**. Re-paste it after adding or
+  renaming a module.
+
 ## How it works
 
 **Making the canvas readable.** Slow Roads renders with WebGL. By default WebGL
@@ -166,7 +195,7 @@ In `CFG` at the top of the script:
 | `EVERY_N` | 1 | capture every Nth frame |
 | `TOGGLE_KEY` | `F8` | show/hide debug view |
 | `VISION` | `'opencv'` | road detector: `'opencv'` or `'plain'` |
-| `CV.L_TOL`, `CV.AB_TOL` | 60, 12 | Lab tolerances around the sampled road colour |
+| `CV.L_BELOW`, `CV.L_ABOVE`, `CV.AB_TOL` | 30, 50, 12 | Lab tolerances around the sampled road colour (wider upward: the far road is hazier) |
 | `CV.CLOSE`, `CV.OPEN` | 5×3, 3×3 | morphology kernel sizes |
 | `CV.BEV_SRC`, `CV.BEV_DST` | | straight-road trapezoid and the rectangle it maps to |
 | `CV.BEV_TOP` | 48 | rows above this are too near the horizon to map |
@@ -178,7 +207,10 @@ In `CFG` at the top of the script:
 | `SAMPLE.MAX_JUMP`, `SAMPLE.RESET_AFTER` | 40, 60 | ignore very different samples, unless they last this many frames |
 | `MATCH.TINT_TOL` | 25 | how close a pixel's tint must be to the road's |
 | `MATCH.BRIGHT_TOL` | 50 | how close its brightness must be |
-| `HOOD.MAX_CHROMA`, `HOOD.MIN_BRIGHT` | 12, 200 | what the bonnet looks like |
+| `HOOD.MAX_CHROMA`, `HOOD.SAME` | 12, 25 | the bonnet: colourless, and the same shade as the bottom row (its brightness changes with the light: 226 sun, 200 shade, 90 night) |
+| `HOOD.NEAR`, `HOOD.RELEARN` | 3, 120 | remember the bonnet edge; only move it a little, or after ~2 s of a new one |
+| `SIGHT.FULL` | 0.6 | road visible this share of the way to the horizon = full speed allowed |
+| `PEDAL.BLIND_KMH`, `PEDAL.NIGHT_KMH`, `PEDAL.DARK` | 20, 28, 55 | speed with almost no road visible; top speed when the frame is darker than DARK |
 | `SCAN_TOP` | 0.42 | highest row to search (fraction of height) |
 | `LOOK_TOP`, `LOOK_BOTTOM` | 0.55, 0.75 | rows used for the steering error |
 | `AUTOPILOT_KEY` | `F9` | autopilot on/off |
@@ -198,8 +230,19 @@ In `CFG` at the top of the script:
 Tune the tolerances by watching the magenta tint: if grass turns magenta, lower
 `MATCH.TINT_TOL`; if shaded road is missing, raise `MATCH.BRIGHT_TOL`.
 
+## Seasons and night
+
+Tested by driving 30-50 s in each (OpenCV detector):
+
+| Condition | Average | Lost the road | What it took |
+|---|---|---|---|
+| Summer day | 65 km/h | never | |
+| Autumn forest | 56 km/h | 2.3 s | the bonnet is darker in shade (200, not 226) so its edge was found at row 80 instead of 72; the dark canopy (L ~20-40) matched the dark road (L ~71) until the brightness window was narrowed and nothing above the horizon counts |
+| Winter | 44 km/h | 0.3 s | nothing; slower because grey snow at the edges makes the bend reading jumpy |
+| Summer night | 28 km/h | never in 51 s | the bonnet is only ~90 bright at night, so it's found by being one flat shade instead of by brightness; only ~6 rows of road are lit, so it steers from the farthest lit rows and caps the speed at 28 |
+
 ## Next
 
-- Test other seasons, night and fog.
+- Fog and dusk.
 - Edge detection (`Canny` + `HoughLinesP`) for when the road and its
   surroundings are the same colour, like a snowy road in snow.
