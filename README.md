@@ -82,10 +82,22 @@ overshot (+0.27, −0.62, +0.74, off the road). With the mouse it held the road
 for over a minute, error never past ±0.14.
 
 **Pedals.** The speed comes from the game's own speedometer text. The target
-speed (35 km/h on a straight, down to 15) drops when the road bends far ahead,
-near the horizon, so the car slows before the bend instead of once it's in it.
-If the road isn't visible up there (tight bend, crest), it counts as a sharp
-bend. Below the target: throttle. More than 3 km/h over: brake.
+speed is 80 km/h on a straight and drops toward 40 when a bend is coming, so
+the car slows before the bend instead of once it's in it.
+
+Spotting the bend: a straight road's centre line is a straight line in the
+picture (it runs to the vanishing point), and a bend curves it. So a line is
+fitted through the near half of the tracked centres, and the far third is
+checked against it. Straights stray under 1.5 px, gentle bends 4–6 px, and
+16 px counts as the sharpest. If too little road is visible to judge (crest,
+tight bend), it's treated as a medium bend.
+
+Below the target: throttle. More than 3 km/h over: brake. In between: coast.
+
+Measured over a minute of driving: average 52 km/h, top 74, never lost the
+road, steering error never past 0.29. (The first version slowed down whenever
+the road near the horizon wasn't visible, which on hazy straights was always,
+and averaged 27 km/h.)
 In between: coast. Keys are fake `KeyboardEvent`s sent to the focused element
 (the game ignores ones sent to `document.body`).
 
@@ -137,10 +149,11 @@ In `CFG` at the top of the script:
 | `STEER.GAIN` | 1.5 | error → steering |
 | `STEER.SMOOTH` | 0.5 | how fast steering follows the error |
 | `STEER.BAR` | 0.25 | half the game's "steer bar screen width" setting |
-| `PEDAL.TARGET_KMH` | 35 | speed on a straight |
-| `PEDAL.MIN_KMH` | 15 | speed in the sharpest bends |
-| `PEDAL.BEND_SLOWDOWN` | 2.5 | how fast the target drops as the road ahead bends |
+| `PEDAL.TARGET_KMH` | 80 | speed on a straight |
+| `PEDAL.MIN_KMH` | 40 | speed in the sharpest bends |
 | `PEDAL.BRAKE_OVER` | 3 | brake when this far over the target |
+| `BEND.PX` | 16 | far road this many px off the near road's line = sharpest bend |
+| `BEND.MIN_ROWS`, `BEND.SHORT` | 10, 0.5 | too little road visible: treat as this much bend |
 | `MIN_RUN` | 3 | ignore road-coloured patches narrower than this |
 | `MAX_JUMP` | 20 | how far the road can shift between rows |
 | `MAX_MISSES` | 4 | rows without road before tracking stops |

@@ -96,15 +96,19 @@
       SMOOTH: 0.5,       // how fast the steering follows the error (1 = instantly)
       BAR: 0.25,         // half the game's "steer bar screen width" (0.5 by default)
     },
-    // Speed is set from how much the road bends FAR ahead (rows above the
-    // look-ahead band), so the car slows before the bend, not once it's in it.
+    // Speed is set from how much the road bends ahead (see bendAhead), so the
+    // car slows before the bend, not once it's in it.
     // Slowing on the steering error alone came too late: at 40 km/h the car was
     // already in the bend when the error grew, and it ran wide.
     PEDAL: {
-      TARGET_KMH: 35,    // speed on a straight
-      MIN_KMH: 15,       // speed in the sharpest bends
-      BEND_SLOWDOWN: 2.5,// km/h target drops by this share per unit of bend (bend 0.2 -> half way)
+      TARGET_KMH: 80,    // speed on a straight
+      MIN_KMH: 40,       // speed in the sharpest bends
       BRAKE_OVER: 3,     // brake when this many km/h over target; coast in between
+    },
+    BEND: {
+      PX: 16,            // far road this many pixels off the near road's line = sharpest bend
+      MIN_ROWS: 10,      // fewer tracked rows than this: can't judge, use SHORT
+      SHORT: 0.5,
     },
   };
 
@@ -312,16 +316,27 @@
     return n ? (sum / n - W / 2) / (W / 2) : null;
   }
 
-  // How much the road bends far ahead, 0 (straight) .. 1 (sharp), from the
-  // rows between SCAN_TOP and LOOK_TOP. If the road isn't found up there
-  // (a tight bend or a crest hides it), count that as sharp.
+  // How much the road bends ahead, 0 (straight) .. 1 (sharp).
+  // A straight road's centre line is a straight line in the picture (it runs
+  // to the vanishing point); a bend curves it. So: fit a line through the near
+  // half of the tracked centres and see how far the far third strays from it.
+  // Measured in-game: straights stray under 1.5 px, a gentle bend 4-6 px, and
+  // it shows up before the steering error grows.
+  // If only a short stretch of road is visible (crest, tight bend), return
+  // CFG.BEND.SHORT: be careful, but don't crawl.
   function bendAhead(centers) {
-    const { W, H } = CFG;
-    const y0 = Math.floor(H * CFG.SCAN_TOP), y1 = Math.floor(H * CFG.LOOK_TOP);
-    let sum = 0, n = 0;
-    for (let y = y0; y < y1; y++) if (centers[y] >= 0) { sum += centers[y]; n++; }
-    if (n < (y1 - y0) / 3) return 1;
-    return Math.min(1, Math.abs(sum / n - W / 2) / (W / 2));
+    const pts = [];
+    for (let y = 0; y < CFG.H; y++) if (centers[y] >= 0) pts.push([y, centers[y]]);
+    const n = pts.length;
+    if (n < CFG.BEND.MIN_ROWS) return CFG.BEND.SHORT;
+    const near = pts.slice(n >> 1), far = pts.slice(0, Math.floor(n / 3));
+    let sy = 0, sx = 0, syy = 0, syx = 0;
+    for (const [y, x] of near) { sy += y; sx += x; syy += y * y; syx += y * x; }
+    const m = near.length;
+    const slope = (m * syx - sy * sx) / (m * syy - sy * sy || 1), icpt = (sx - slope * sy) / m;
+    let dev = 0;
+    for (const [y, x] of far) dev += x - (icpt + slope * y);
+    return Math.min(1, Math.abs(dev / far.length) / CFG.BEND.PX);
   }
 
   // ---------------------------------------------------------------------------
@@ -404,8 +419,8 @@
     // Pedals: aim for a target speed, lower when a bend is coming.
     // Below target: throttle. Above by more than BRAKE_OVER: brake. In between: coast.
     // The bend estimate jumps around a bit, so drop the target fast, raise it slowly.
-    bend = bendNow > bend ? bendNow : bend + (bendNow - bend) * 0.02;
-    const slow = Math.min(1, Math.max(bend, Math.abs(errSmooth)) * P.BEND_SLOWDOWN);
+    bend = bendNow > bend ? bendNow : bend + (bendNow - bend) * 0.03;
+    const slow = Math.min(1, Math.max(bend, Math.abs(errSmooth) * 2));
     target = P.TARGET_KMH - (P.TARGET_KMH - P.MIN_KMH) * slow;
     if (speed === null || speed < target) setPedal('THROTTLE');
     else if (speed > target + P.BRAKE_OVER) setPedal('BRAKE');
@@ -502,7 +517,7 @@ function buildOverlay() {
     }
 
     // Expose latest results for poking around in the console: window.slorod.err etc.
-    window.slorod = { frame: img, mask, centers, err, hood, roadRef, autopilot, steer, speed, pedal, game, CFG };
+    window.slorod = { frame: img, mask, centers, err, hood, roadRef, autopilot, steer, speed, pedal, bend, target, game, CFG };
   }
 
   // Frame with road pixels tinted magenta, the tracked centre line in red,
