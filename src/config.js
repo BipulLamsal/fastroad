@@ -12,6 +12,11 @@
     // Which road detector to use: 'opencv' or 'plain' (the hand-written one).
     // 'plain' is also used until OpenCV has loaded (a few seconds at start).
     VISION: 'opencv',
+    // Which eye drives: 'opencv', or 'roadnet' (the trained network's masks).
+    // OpenCV keeps running either way, as the network's teacher and yardstick.
+    DRIVE_WITH: 'opencv',
+    DRIVE_KEY: 'F4',       // switch between the two while driving
+    NET_ROAD: 0.5,         // network probability that counts as road / lane line
 
     // OpenCV detector: Lab colour + morphology + connected road blob, and a
     // bird's-eye view to measure bends.
@@ -112,7 +117,10 @@
     // With the mouse, steering = GAIN x error, set directly every frame.
     STEER: {
       GAIN: 1.5,         // error 0.2 -> wheel at 30% to that side
-      SMOOTH: 0.5,       // how fast the steering follows the error (1 = instantly)
+      SMOOTH: 0.35,      // how fast the smoothed error follows the measured one (1 = instantly)
+      DAMP: 0.35,        // steer against the error's rate of change (per second): stops the weaving
+      RATE_SMOOTH: 0.15, // smoothing of that rate (1 = raw)
+      MAX_RATE: 2.0,     // the wheel turns at most this much per second (full lock = 1)
       BAR: 0.25,         // half the game's "steer bar screen width" (0.5 by default)
     },
     // Speed is set from how much the road bends ahead (see bendAhead), so the
@@ -141,7 +149,8 @@
       MIN_WIDTH: 16,       // narrower road rows are too far away to split into lanes
       HORIZON: 44,         // row where the road's edges meet (measured from a straight road)
       RATIO_START: 2.6,    // usual width / (row - horizon) to start from: 70 px at row 71 on a straight road
-      WIDE: 1.3,           // a frame whose road is this much wider than usual (bridge walls) doesn't teach the usual width
+      WIDE: 1.3,
+      WIDTH_TRUST: 0.25,   // without a centre line, trust the road's middle if its width is within 25% of usual           // a frame whose road is this much wider than usual (bridge walls) doesn't teach the usual width
       MIN_ROWS: 4,         // lane centres needed in the look-ahead band to steer by them
       ON_ROAD_MARKS: 3,    // this many marking pixels just above the bonnet = on a road, even if it looks wall-to-wall grey
     },
@@ -160,7 +169,7 @@
       BATCH: 4,
       LR: 0.001,           // Adam learning rate
       TRAIN_GAP: 20,       // ms pause between training steps (it runs in a worker, so short is fine)
-      PREDICT_EVERY: 2,    // offer every Nth frame to the network (skipped while it's still busy)
+      PREDICT_EVERY: 1,    // offer every Nth frame to the network (skipped while it's still busy)
       SAVE_EVERY: 200,     // steps between saving the weights to the browser
       LANE_WEIGHT: 8,      // lane pixels are rare, so a missed one costs this much more
     },

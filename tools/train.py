@@ -34,8 +34,13 @@ BN_EPS = 1e-3  # tf.js BatchNormalization default
 
 # ---------------------------------------------------------------- data
 
-def load_sessions():
-    xs, ms, ls, ds = [], [], [], []
+def load_sessions(only_ok=True):
+    """All recorded frames. With data/conditions.json, only the conditions
+    where the teacher's labels are trustworthy (only_ok), and a condition name
+    per frame."""
+    cond_file = ROOT / 'data/conditions.json'
+    conds = json.loads(cond_file.read_text()) if cond_file.exists() else {}
+    xs, ms, ls, ds, names = [], [], [], [], []
     for f in sorted((ROOT / 'data').glob('session-*.bin')):
         raw = np.fromfile(f, dtype=np.uint8)
         n = len(raw) // RECORD
@@ -46,10 +51,47 @@ def load_sessions():
         ms.append(r[:, N_X:N_X + N_M].reshape(n, H, W))
         ls.append(r[:, N_X + N_M:N_X + 2 * N_M].reshape(n, H, W))
         ds.append(r[:, N_X + 2 * N_M:].copy().view(np.float32).reshape(n, 2))
-        print(f'{f.name}: {n} frames')
+        name = np.array(['unlabelled'] * n, dtype=object)
+        keep = np.ones(n, bool)
+        for c in conds.get(f.name, []):
+            name[c['from']:c['to']] = c['name']
+            if only_ok and not c['teacher_ok']:
+                keep[c['from']:c['to']] = False
+        for lst in (xs, ms, ls, ds):
+            lst[-1] = lst[-1][keep]
+        names.append(name[keep])
+        print(f'{f.name}: {n} frames, {int(keep.sum())} from conditions with good labels')
     if not xs:
         raise SystemExit('no frames in data/ yet: record some with F6 first')
-    return np.concatenate(xs), np.concatenate(ms), np.concatenate(ls), np.concatenate(ds)
+    return np.concatenate(xs), np.concatenate(ms), np.concatenate(ls), np.concatenate(ds), np.concatenate(names)
+
+
+def clean(X, M, Lm, D, limit=0.3):
+    """Drop frames where the teacher (OpenCV) was visibly wrong.
+
+    A road can't be much wider than the usual road at that row, nor fill the
+    frame edge to edge: rows like that are snow, fog or grass leaking into the
+    mask. Snow sparkle also shows up as 'lane markings' everywhere, so frames
+    with several times the usual amount of lane pixels go too.
+    """
+    widths = M.sum(2)
+    med = np.array([np.median(c[c > 0]) if (c > 0).any() else 0 for c in widths.T])
+    wide = (widths > 1.5 * med[None] + 2) & (widths > 0)
+    edge = (M[:, :, 0] > 0) & (M[:, :, -1] > 0)
+    bad_road = (wide | edge).sum(1) / np.maximum((widths > 0).sum(1), 1) > limit
+    lane_px = Lm.reshape(len(Lm), -1).sum(1)
+    bad_lane = lane_px > 3 * np.median(lane_px) + 20
+    keep = ~(bad_road | bad_lane)
+    print(f'teacher filter: dropped {int(bad_road.sum())} frames with road leaks, '
+          f'{int((bad_lane & ~bad_road).sum())} more with noisy lane labels; {int(keep.sum())} left')
+    return X[keep], M[keep], Lm[keep], D[keep], {'road_leak': int(bad_road.sum()), 'lane_noise': int((bad_lane & ~bad_road).sum())}, keep
+
+
+def dice_loss(p, t, eps=1.0):
+    """1 - overlap/size, per frame: rewards getting thin lane lines right even
+    though they're ~2% of the pixels, where plain cross-entropy mostly learns 'no'."""
+    inter = (p * t).sum((1, 2, 3))
+    return (1 - (2 * inter + eps) / (p.sum((1, 2, 3)) + t.sum((1, 2, 3)) + eps)).mean()
 
 
 # ---------------------------------------------------------------- model
@@ -205,10 +247,18 @@ def main():
     ap.add_argument('--batch', type=int, default=32)
     ap.add_argument('--lr', type=float, default=2e-3)
     ap.add_argument('--lane-weight', type=float, default=8.0)
+    ap.add_argument('--no-clean', action='store_true', help="keep frames the teacher got wrong")
+    ap.add_argument('--no-dice', action='store_true', help='lanes with weighted cross-entropy only')
+    ap.add_argument('--all-conditions', action='store_true', help='also train on conditions where the teacher is wrong')
     a = ap.parse_args()
     torch.manual_seed(0)
 
-    X, M, Lm, D = load_sessions()
+    X, M, Lm, D, names = load_sessions(only_ok=not a.all_conditions)
+    recorded = len(X)
+    dropped = {}
+    if not a.no_clean:
+        X, M, Lm, D, dropped, kept = clean(X, M, Lm, D)
+        names = names[kept]
     n = len(X)
     # Validation: random blocks of 50 neighbouring frames (15% of them), so it
     # covers every season but never sits right next to a training frame
@@ -236,6 +286,8 @@ def main():
         la = F.binary_cross_entropy(area, m)
         w = 1 + (a.lane_weight - 1) * l
         ll = F.binary_cross_entropy(lanes, l, weight=w)
+        if not a.no_dice:
+            ll = ll + dice_loss(lanes, l)
         ld = F.mse_loss(drive, d)
         return la, ll, ld
 
@@ -269,9 +321,20 @@ def main():
               f"road IoU {rec['road_iou']:.3f}  lane IoU {rec['lane_iou']:.3f}  steer MAE {rec['steer_mae']:.3f}  "
               f"({rec['secs']:.1f}s)", flush=True)
 
+    # Per condition, on the validation blocks.
+    per_cond = {}
+    with torch.no_grad():
+        out = model(va[0])
+        vn = names[is_val]
+        for c in sorted(set(vn)):
+            k = torch.from_numpy(vn == c)
+            per_cond[c] = {'frames': int(k.sum()), 'road_iou': iou(out[0][k], va[1][k]), 'lane_iou': iou(out[1][k], va[2][k])}
+            print(f"  {c:28s} {per_cond[c]['frames']:4d} frames  road IoU {per_cond[c]['road_iou']:.3f}  lane IoU {per_cond[c]['lane_iou']:.3f}")
     (ROOT / 'models').mkdir(exist_ok=True)
     torch.save(model.state_dict(), ROOT / 'models/roadnet.pt')
-    (ROOT / 'models/history.json').write_text(json.dumps({'weights': params, 'frames': n, 'epochs': history}, indent=1))
+    (ROOT / 'models/history.json').write_text(json.dumps({'weights': params, 'frames': n, 'recorded': recorded, 'dropped': dropped,
+                                                           'clean': not a.no_clean, 'dice': not a.no_dice,
+                                                           'all_conditions': a.all_conditions, 'per_condition': per_cond, 'epochs': history}, indent=1))
     export(model, va[0][:1])
 
 

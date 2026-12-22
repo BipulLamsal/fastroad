@@ -61,6 +61,7 @@
     setPedal(null);
     if (game) setSteer(0, game);
     state.errSmooth = 0;
+    state.lastT = 0;
   }
 
   function toggle(game) {
@@ -88,8 +89,22 @@
     }
     state.lostFor = 0;
 
+    // PD steering. Proportional alone weaves: by the time the car is centred
+    // it's still pointing across the road, so it overshoots, and again the
+    // other way. The damping term steers against how fast the error is
+    // changing, which is roughly where the car is pointing, so it eases off
+    // before it gets there. Then the wheel may only turn so fast.
+    const now = performance.now();
+    const dt = Math.min(0.1, Math.max(0.005, (now - (state.lastT || now - 33)) / 1000));
+    state.lastT = now;
+    const prev = state.errSmooth;
     state.errSmooth += (err - state.errSmooth) * St.SMOOTH;
-    setSteer(state.errSmooth * St.GAIN, game);
+    // The rate is noisy frame to frame (a few pixels of mask jitter), and
+    // damping on raw noise makes the wheel twitch: smooth it as well.
+    state.rate = (state.rate || 0) + ((state.errSmooth - prev) / dt - (state.rate || 0)) * St.RATE_SMOOTH;
+    const want = state.errSmooth * St.GAIN + state.rate * St.DAMP;
+    const maxStep = St.MAX_RATE * dt;
+    setSteer(state.steer + Math.max(-maxStep, Math.min(maxStep, want - state.steer)), game);
 
     // Pedals: aim for a target speed, lower when a bend is coming.
     // Below target: throttle. Above by more than BRAKE_OVER: brake. In between: coast.

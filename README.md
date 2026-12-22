@@ -6,6 +6,35 @@ by looking at the screen, the same way you do: no game internals, just pixels.
 It grabs frames from the game, finds the road in them, works out which way to
 steer, and drives: steering with the mouse, throttle and brakes with the arrow keys.
 
+## What it looks like
+
+![The autopilot driving in summer, with the debug overlay](paper/figures/summer.jpg)
+
+The overlay (top right) shows what the script sees: the 160×90 frame with the
+detected road in magenta, lane markings in yellow, the steering target in
+green and the bonnet edge in cyan. Below that are the bird's-eye view with the
+fitted road curve, and RoadNet's own prediction.
+
+| Autumn | Winter | Night |
+|---|---|---|
+| ![autumn](paper/figures/autumn.jpg) | ![winter](paper/figures/winter.jpg) | ![night](paper/figures/night.jpg) |
+
+## RoadNet architecture
+
+![RoadNet architecture, with a recorded frame going through it](paper/figures/architecture.png)
+
+A 49,892-weight encoder-decoder (about 200 KB) that takes an 80×48 frame:
+
+- **Encoder:** depthwise-separable convolutions down to 10×6.
+- **Context:** pyramid pooling at three scales.
+- **Decoder:** gated skip connections back up to 80×48.
+- **Heads:** three outputs: road area, lane lines, and steering error with bend.
+
+It's trained on frames labelled automatically by the OpenCV pipeline, and runs
+in the browser in about 17 ms per frame. The bottom row of the figure shows
+one recorded frame, RoadNet's predictions for it, and the OpenCV labels it
+learned from. Training details and results are in [the paper](paper/paper.pdf).
+
 ## Install
 
 1. Install a userscript manager (Tampermonkey, Violentmonkey).

@@ -50,8 +50,8 @@
     return y => (ratio === null ? null : ratio * (y - hz));
   }
 
-  // Middle of the lane we drive in, per row (-1 where there's no centre line
-  // to go by: single-track roads, a gap in the dashes). The centre line is
+  // Middle of the lane we drive in, per row (-1 where neither a centre line
+  // nor a believable road width gives it). The centre line is
   // the markings within a quarter road width of the road's middle; our lane's
   // middle is a quarter of the *expected* road width beside it. Using the
   // road's measured edges instead put the lane on the bridge wall.
@@ -65,8 +65,12 @@
       for (let x = Math.max(0, Math.ceil(centers[y] - ew / 4)); x <= Math.min(W - 1, Math.floor(centers[y] + ew / 4)); x++) {
         if (lines[y * W + x]) { sum += x; n++; }
       }
-      if (!n) continue;
-      const mid = sum / n;
+      // No centre line in this row (a gap in the dashes, faded paint, no
+      // marking at all): the road's own middle stands in for it, but only
+      // where the road is about as wide as a road should be here, so a mask
+      // that leaked into the verge or a field can't drag the lane sideways.
+      if (!n && Math.abs(widths[y] - ew) > ew * CFG.LANE.WIDTH_TRUST) continue;
+      const mid = n ? sum / n : centers[y];
       out[y] = Math.round(side === 'left' ? mid - ew / 4 : mid + ew / 4);
     }
     return out;

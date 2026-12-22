@@ -141,7 +141,7 @@
       ` fps ${fps.toFixed(0)} | capture ${f.captureMs.toFixed(1)}ms | brightness ${f.bright.toFixed(0)}\n` +
       ` road colour ${Math.round(swatch.r)},${Math.round(swatch.g)},${Math.round(swatch.b)}` +
       (rejected && !f.useCV ? ` (ignoring odd samples: ${rejected})` : '') + '\n' +
-      ` hood row ${f.hood} | road ${f.rows} rows | ${f.inLane ? CFG.LANE.SIDE + ' lane' : 'road middle'} | ${road}\n` +
+      ` ${f.driver} drives (${CFG.DRIVE_KEY}) | hood row ${f.hood} | road ${f.rows} rows | ${f.inLane ? CFG.LANE.SIDE + ' lane' : 'road middle'} | ${road}\n` +
       ` autopilot ${c.autopilot ? 'ON' : 'off'} (${CFG.AUTOPILOT_KEY})` +
       (c.autopilot ? ` | steer ${sign(c.steer)} | bend ${c.bend.toFixed(2)} | sight ${f.sight.toFixed(2)}` +
         ` | ${c.speed === null ? '? ' : c.speed.toFixed(0)}/${c.target.toFixed(0)} km/h ${ARROWS[c.pedal] || '·'}` +

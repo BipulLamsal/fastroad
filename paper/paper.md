@@ -6,7 +6,7 @@ date: "December 2026"
 
 # Abstract
 
-We build an autopilot for the browser driving game *Slow Roads* that sees only
+I build an autopilot for the browser driving game *Slow Roads* that sees only
 the pixels of the screen, the way a camera on a real car would. The game's
 internal state (car position, road geometry) is never read. A userscript
 captures each frame at 160×90, finds the road with classical computer vision
@@ -15,16 +15,19 @@ components in OpenCV.js), measures upcoming bends in a bird's-eye view, keeps
 to the left lane using the painted markings, and drives the car through the
 game's mouse steering and arrow-key pedals. On test drives it averaged
 **54–67 km/h without leaving the road** in summer, autumn, winter and at night.
-We then use the classical pipeline as a teacher: it labelled **3,215 frames**
-automatically, on which we trained *RoadNet*, a 50k-parameter segmentation
-network small enough to run inside the browser. We report what worked, what
-failed, and why, including several dead ends.
+I then use the classical pipeline as a teacher: it labelled **3,215 frames**
+automatically, on which I trained *RoadNet*, a 50k-parameter segmentation
+network small enough to run inside the browser (17 ms per frame). Training only
+on conditions where the teacher's labels are reliable, filtering bad labels and
+adding a Dice loss raised lane agreement from 0.55 to 0.81 IoU. RoadNet can
+drive the car (one run: 30 s at 73 km/h, always in lane) but not yet reliably.
+I report what worked, what failed, and why, including several dead ends.
 
 # 1. Introduction
 
 Lane keeping is one of the oldest problems in vision-based driving. Before deep
 learning, systems found the road by colour and edges and steered toward its
-centre. We revisit that setting in a safe, repeatable environment: *Slow
+centre. I revisit that setting in a safe, repeatable environment: *Slow
 Roads*, a free WebGL driving game with endless procedurally generated roads,
 four seasons, day/night cycles and weather.
 
@@ -34,9 +37,9 @@ The constraints of the project:
 * **Runs in the browser.** Everything is a Tampermonkey userscript; it must not
   slow the game down.
 * **Honest evaluation.** Every change was tested by driving in the game, and
-  we report the numbers we measured, including failures.
+  I report the numbers I measured, including failures.
 
-Our questions were: how far does hand-written computer vision get across
+My questions were: how far does hand-written computer vision get across
 seasons and lighting, and can a tiny network learn the same task from labels
 produced by the hand-written system itself?
 
@@ -48,7 +51,7 @@ Each screen refresh (via `requestAnimationFrame`) the script runs this
 pipeline:
 
 1. **Capture.** WebGL normally clears its buffer after drawing, so reading the
-   canvas gives black. We patch `getContext` at page start to set
+   canvas gives black. I patch `getContext` at page start to set
    `preserveDrawingBuffer: true`, then shrink the game canvas into a 160×90
    offscreen canvas and read its pixels (≈1 ms).
 2. **Bonnet detection.** The camera sits on the bonnet, so the car is always at
@@ -89,7 +92,7 @@ error during the run.
 The first controller pressed the arrow keys, holding a key for longer when the
 error was larger. In this game, holding a key keeps *turning the wheel
 further*, and it straightens slowly. Each correction overshot more than the
-last; we logged steering errors of +0.27, then −0.62, then +0.74 before the car
+last; I logged steering errors of +0.27, then −0.62, then +0.74 before the car
 left the road. No tuning fixed this: the key controls the *rate* of steering,
 not the steering angle.
 
@@ -106,7 +109,7 @@ To avoid running wide in bends, the first speed controller slowed down when the
 road far ahead could not be seen. But distant road is hazy and stops matching
 the road colour, so it slowed down on almost every straight (average 27 km/h).
 
-We replaced it with a shape test. On a straight road the centre line is a
+I replaced it with a shape test. On a straight road the centre line is a
 straight line in the image; a bend makes it curve. Fitting a line through the
 near rows and measuring how far the far rows stray from it gave < 1.5 px on
 straights and 4–6 px in gentle bends, and it fires *before* the bend.
@@ -155,13 +158,13 @@ Two failures drove the fixes:
 
 ## 3.5 Lane keeping and bridges
 
-Driving in the middle of a two-lane road is unrealistic, so we added lane
+Driving in the middle of a two-lane road is unrealistic, so I added lane
 keeping (Section 2, step 6). With it the car kept to the left lane for a 60 s
 run at 67 km/h on average, without losing the road.
 
 Bridges broke it twice. Their grey concrete walls have the same colour as the
 road, so the road blob spanned wall to wall. First, the system decided it was
-off the road and stopped; we fixed this by treating lane markings near the
+off the road and stopped; I fixed this by treating lane markings near the
 bonnet as proof of being on a road. Second, the lane centre was computed from
 the measured left edge, which was the wall, and the car steered into it. We
 fixed this by placing the lane from a *learned expected road width* per image
@@ -169,7 +172,26 @@ row instead of the measured edge, and by not updating that width on frames that
 suddenly get much wider. After the fix the car crossed the bridge in the left
 lane (41 s run, 54 km/h average, max 75, never lost).
 
-## 3.6 Failure mode: leaving the road
+## 3.6 Smooth steering
+
+The proportional controller (steer = 1.5 × error) kept the car on the road but
+weaved: by the time the car is back on its line it is still pointing across
+the road, so it overshoots, and again the other way. I added a damping term
+that steers against how fast the error is changing (a PD controller), smoothed
+that rate (raw, it reacts to mask noise and makes the wheel twitch), and
+limited how fast the wheel may turn. Measured over 30 s of summer driving
+(wheel reversals: changes of steering direction):
+
+| Steering | Wheel reversals per 10 s | Wheel movement per s | Max \|err\| | In lane |
+|---|---|---|---|---|
+| Proportional only | 8.6 | 0.14 | 0.21 | 99% |
+| PD, raw rate | 21.8 | 0.13 | 0.14 | 100% |
+| **PD, smoothed rate, rate limit** | **3.4** | **0.09** | 0.20 | 100% |
+
+The middle row is a useful negative result: damping on the raw rate held the
+line more tightly but made the wheel twitch more than before.
+
+## 3.7 Failure mode: leaving the road
 
 ![Figure 5. Off the road. When the sampled "road" colour suddenly changes (grass), the system refuses to learn it, reports "off road?", releases the throttle and brakes, rather than following the field.](figures/offroad.jpg)
 
@@ -185,7 +207,7 @@ is still manual.
 
 Hand-written rules will eventually meet a case they cannot handle (a snowy road
 next to snow, fog). Labelling thousands of frames by hand is expensive, but the
-classical pipeline is right most of the time. We therefore use it as a
+classical pipeline is right most of the time. I therefore use it as a
 **teacher**: on frames where it is confident (on the road, at least 15 rows of
 road tracked), its road mask, lane-marking mask and steering values become the
 training labels.
@@ -207,9 +229,11 @@ fusion):
   head predicting steering error and bend.
 * **Size:** 49,892 trainable weights (≈200 KB as float32).
 
+![Figure 6. RoadNet's architecture (top) and a worked example (bottom): one recorded summer frame, the trained network's road probability and lane lines, and the OpenCV labels it learned from. Here the network's lane lines are more complete than its teacher's patchy label: it has learned what lane lines look like, not just copied the pixels.](figures/architecture.png)
+
 ## 4.3 Training inside the browser (failed)
 
-We first tried to train RoadNet live in the browser with TensorFlow.js while
+I first tried to train RoadNet live in the browser with TensorFlow.js while
 the car drove.
 
 | Where | Time per training step | Effect on the game |
@@ -224,10 +248,10 @@ Training in the browser is not practical on this machine.
 
 ## 4.4 Training offline
 
-We moved training out of the browser:
+I moved training out of the browser:
 
 1. **Recording.** The userscript posts confident frames (every 4th, to avoid
-   near-duplicates) with their labels to a tiny local server. We drove through
+   near-duplicates) with their labels to a tiny local server. I drove through
    summer, autumn, winter, night and a foggy spring dusk: **3,215 frames**.
 2. **Training.** The same network rebuilt in PyTorch on the CPU: one step on a
    batch of 32 takes 0.6 s, roughly **200× faster per frame** than the
@@ -242,7 +266,7 @@ We moved training out of the browser:
 
 ## 4.5 Results
 
-![Figure 6. RoadNet training on 3,215 self-labelled frames: loss (left) and agreement with the classical pipeline on held-out frames (right).](figures/training.png)
+![Figure 7. RoadNet (first version) training on 3,215 self-labelled frames: loss (left) and agreement with the classical pipeline on held-out frames (right).](figures/training.png)
 
 | Metric (held-out frames) | RoadNet |
 |---|---|
@@ -255,15 +279,79 @@ We moved training out of the browser:
 **In the browser.** The exported weights load into the TF.js model and
 reproduce PyTorch's output on a test frame to within 1.5×10⁻⁷. On the WASM
 backend in a Web Worker, RoadNet takes **17 ms per frame** without affecting
-the game. Live at night (Figure 7) it agreed with OpenCV at 85% road IoU and
+the game. Live at night (Figure 8) it agreed with OpenCV at 85% road IoU and
 54% lane IoU.
 
-![Figure 7. RoadNet running live in the browser at night. Lower-right panel: RoadNet's own prediction (cyan = road, yellow = lane lines), next to OpenCV's mask in the upper panel. The last text line shows its speed (17 ms) and its agreement with OpenCV.](figures/roadnet-live.jpg)
+![Figure 8. RoadNet running live in the browser at night. Lower-right panel: RoadNet's own prediction (cyan = road, yellow = lane lines), next to OpenCV's mask in the upper panel. The last text line shows its speed (17 ms) and its agreement with OpenCV.](figures/roadnet-live.jpg)
 
 IoU is measured against the classical pipeline's labels on the held-out
 blocks, so it shows how well RoadNet *imitates* the teacher, not absolute
 accuracy; where the teacher is wrong (for example grass in the headlight cone
 at night, Figure 4), RoadNet is trained to be wrong too.
+
+## 4.6 Fixing the teacher's mistakes (RoadNet v2)
+
+The first network copied OpenCV faithfully, including where OpenCV is wrong.
+Looking through the recorded labels confirmed this: in winter OpenCV marked
+snow as road and snow sparkle as lane lines; at night, lit grass; at dusk in
+fog, whole fields. I made three changes:
+
+1. **Keep only conditions where the teacher is reliable.** I recorded a second
+   session (5,159 frames in total) and noted which frames came from which
+   condition. Only clear daylight conditions (summer, autumn day, spring dawn)
+   are used for training. Winter, night, fog and dusk are left out.
+2. **Filter bad labels automatically.** A road cannot be much wider than the
+   usual road at that image row, or fill the frame edge to edge. Frames where
+   more than 30% of road rows break this are dropped (123 frames). Frames with
+   several times the usual number of lane pixels are dropped too.
+3. **A loss for thin lines.** Lane lines are about 2% of the pixels, so plain
+   cross-entropy mostly learns "no lane". I added a Dice loss, which scores
+   the overlap of predicted and true lane pixels directly.
+
+| | v1 | v2 |
+|---|---|---|
+| Training frames | 3,215 (all conditions) | 2,635 (good conditions, filtered) |
+| Road IoU vs. teacher | 0.91 | 0.91 |
+| Lane IoU vs. teacher | 0.55 | **0.81** |
+| Road / lane IoU, summer day | — | 0.96 / 0.87 |
+| Road / lane IoU, autumn day | — | 0.96 / 0.86 |
+| Road / lane IoU, a new summer road | — | 0.60 / 0.53 |
+
+The validation sets differ between v1 and v2 (v2 excludes the bad
+conditions), so part of the lane improvement comes from easier validation
+data; the driving test below compares the two on the road instead. The low
+score on the newest summer road (a forest road, unlike most of the data) shows
+the network still needs more variety.
+
+In conditions it never trained on, the network can even beat its teacher: at
+an autumn dusk, OpenCV's mask leaked over the whole forest while RoadNet's
+prediction stayed on the road.
+
+## 4.7 Letting RoadNet drive
+
+Finally I let the network's masks drive the car. A key switches between
+OpenCV and RoadNet; everything after the mask (tracking, lane keeping,
+control) is unchanged.
+
+| Summer, network drives | v1 | v2, run 1 | v2, run 2 (PD steering) | v2, run 3 (PD steering) |
+|---|---|---|---|---|
+| Run length | 46 s | 62 s | 30 s | 40 s |
+| Average speed | 16 km/h | 25 km/h | **73 km/h** | 19 km/h |
+| Time with no road ahead | 32.8 s (71%) | 12.3 s (20%) | **0 s** | 29.5 s (74%) |
+| In the left lane | — | 92% | **100%** | 28% |
+
+![Figure 9. RoadNet v2 driving on a forest road in the left lane at 60 km/h. Lower-right panel: the network's road (cyan) and lane lines (yellow).](figures/roadnet-drives.jpg)
+
+v1 drove at 63 km/h for a few seconds, then stopped on a road it did not
+recognise: it predicted no road just above the bonnet, although OpenCV saw
+road there. v2 drove in the left lane at about 60 km/h for most of the run,
+then lost the road on a bend and stopped. With the smoother steering, one v2
+run was flawless (30 s at 73 km/h, always in lane), but the next ran wide on a
+bend after about 10 s and left the road. So v2 *can* drive, but not reliably:
+on roads unlike its training data its masks flicker, and steering cannot fix
+bad input. OpenCV in daylight remains the more reliable driver (63–68 km/h,
+never losing the road). The obvious next step is far more varied daylight
+training data.
 
 # 5. Discussion
 
@@ -274,8 +362,10 @@ at night, Figure 4), RoadNet is trained to be wrong too.
 * **Measure shape, not visibility.** Bends are better detected by the
   curvature of the road centre line than by how far the road can be seen.
 * **Self-labelling works, with caveats.** The classical pipeline produced a
-  usable dataset in about 15 minutes of driving, with no manual labels, but its
-  mistakes become the network's mistakes.
+  usable dataset in minutes of driving, with no manual labels, but its
+  mistakes become the network's mistakes. Choosing *which* labels to trust
+  (by condition, and with automatic filters) mattered more than the
+  architecture: lane IoU rose from 0.55 to 0.81.
 * **Browser limits.** Inference of a 50k-weight network is cheap in the
   browser; training is not.
 
@@ -284,8 +374,8 @@ numbers have high variance. The autopilot cannot recover once it leaves the
 road. The network has only been compared with its teacher, not with
 hand-labelled ground truth.
 
-**Future work.** Hand-label a small test set to measure true accuracy; let
-RoadNet drive and compare with OpenCV on the same road; edge detection for
+**Future work.** Hand-label a small test set to measure true accuracy; record
+much more varied daylight data so the network drives as well as OpenCV; edge detection for
 snow-covered roads; automatic recovery; and a race against the game's own
 AUTODRIVE.
 
